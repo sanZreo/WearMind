@@ -677,7 +677,7 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 | 场景 | HTTP | `code` | 响应体是否区分原因 |
 |---|---|---|---|
 | 未登录访问受保护接口 | 401 | `authentication_required` | 不区分（沿用现有）。**四种成因完全同形**：无 Cookie / 令牌伪造 / 空闲过期 / 绝对过期 / 已撤销 |
-| 登录：邮箱不存在 | 401 | `invalid_credentials` | **与密码错逐字节一致**（状态码、`code`、`message`、`details` 结构、响应头） |
+| 登录：邮箱不存在 | 401 | `invalid_credentials` | **除 `request_id` 外逐字段相等**（状态码、`code`、`message`、`details`、其余响应头）；精确断言见 §10.5 |
 | 登录：密码错 | 401 | `invalid_credentials` | 同上 |
 | 登录：账号被禁用（将来） | 401 | `invalid_credentials` | 同上（对外不暴露"你被禁用"） |
 | 会话过期/已撤销 | 401 | `authentication_required` | 一致；差异只写服务端日志 |
@@ -689,7 +689,7 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 | 注册：邮箱已存在 | 409 | `email_taken` | **明确告知"该邮箱已注册"**（决策 D3：这是刻意的取舍，见下） |
 | 密码不合规 | 422 | `validation_error` | 可区分（属表单校验，不泄漏账号信息）；**响应体不回显用户输入**，见 §10.2 |
 
-**实现要点**：现有 `AppError` → `{code, message, details}` 的结构已经统一（`app/core/errors.py`），新增错误类直接继承即可，不需要改异常处理器。**新增的 `invalid_credentials` 必须写成与 `authentication_required` 结构完全同形**，避免"响应形状不同"成为侧信道。
+**实现要点**：`AppError` → `{code, message, details, request_id}` 的响应结构已经统一（`app/core/errors.py`），新增错误类直接继承即可。**唯一的例外是 `headers`**：401 需要同时下发清除 Cookie 的 `Set-Cookie`，因此 `AppError` 已增加可选 `headers` 字段、异常处理器透传（v3 修正，见 §17 与 §10.5）。**新增的 `invalid_credentials` 必须写成与 `authentication_required` 结构完全同形**，避免"响应形状不同"成为侧信道。
 
 ### 10.1 三个 403/401 的取舍：为什么 CSRF 错误可以"说得清楚"
 
@@ -728,6 +728,40 @@ v1 写的是"响应耗时都一致"—— **这是无法验收的承诺**。JIT 
 | 静默 `201` 但什么也不做 | 不泄漏 | 更糟：用户以为自己注册成功，下次登录必然失败 | ❌ |
 
 代价的补偿措施：① 注册限流 5 次/小时/IP，把枚举成本抬高；② `email_taken` 的响应**不区分**"邮箱存在但账号被禁用"等内部状态；③ 该泄漏面已在 §3.4 U9 与本节显式记录，属于**知情接受**而非疏漏。真正的根治是等有邮件通道后改成"注册即发验证邮件 + 统一 202"，届时只需换这一处的返回。
+
+### 10.5 "除 `request_id` 外逐字段相等"的精确含义与测试写法（v3 修正）
+
+**为什么"逐字节相同"不可实现。** `_body()` 的 `request_id` 来自 `get_request_id()`，而它由 `RequestContextMiddleware` 按**每个请求**生成（`uuid.uuid4().hex[:16]`，或沿用客户端传的 `X-Request-ID`）。于是"错误密码"与"邮箱不存在"是两次独立请求，`request_id` 必然不同 —— 要求响应体逐字节相同，等于要求两条路径在同一个请求里发生，**这种测试必然红灯**。v2 的写法是把不可验收的断言写进了验收表。
+
+**改为可验收的形态**：
+
+| 断言 | 内容 | 属排除项 |
+|---|---|---|
+| A1 | 两次请求都返回 `401`，且 `code` 都是 `invalid_credentials` | — |
+| A2 | 两次响应的 JSON **删掉 `error.request_id` 后完全相等**（`code` / `message` / `details` 逐字段比对，含 `details` 为 `null` 这一事实） | `error.request_id` |
+| A3 | 信封结构未被改变：`set(error) == {"code", "message", "details", "request_id"}`，两处相同 | — |
+| A4 | **同一请求内三处一致**：`error.request_id` == 该响应头 `X-Request-ID` == 该请求所有日志行里的 `request_id` | — |
+| A5 | 响应头集合除 `Date` / `Content-Length` / `X-Request-ID` 外相同；**不比对 `Set-Cookie`**（§13.3 已说明差异合法） | `Date`、`Content-Length`、`X-Request-ID`、`Set-Cookie` |
+
+**关于"两条路径在同一请求内共用同一个 `request_id`"这句（审核原文）**：两条登录路径是**两次独立请求**，结构上不可能共享 `request_id`，这句按字面无法实现。其实际要保障的语义是 A4 —— **一次请求内**响应体、响应头、日志三处的 `request_id` 必须是同一个值。本节按 A4 落地；若确实需要"两次请求可比"，做法是让测试显式发送相同 `X-Request-ID`（中间件会沿用客户端值），但**生产环境不应依赖这一点**（客户端可任意伪造该头，它只用于串联日志，不是安全边界）。
+
+**测试写法（示例，T5 落地）**：
+
+```python
+def _comparable(resp) -> dict:
+    body = resp.json()["error"]
+    return {k: v for k, v in body.items() if k != "request_id"}
+
+def test_login_failures_are_indistinguishable(api_client):
+    wrong_pw = api_client.post("/api/v1/auth/login", json={"email": E, "password": "bad"})
+    unknown = api_client.post("/api/v1/auth/login", json={"email": "nobody@example.com", "password": "bad"})
+    assert wrong_pw.status_code == unknown.status_code == 401
+    assert _comparable(wrong_pw) == _comparable(unknown)      # A2
+    assert set(wrong_pw.json()["error"]) == {"code", "message", "details", "request_id"}  # A3
+    assert wrong_pw.json()["error"]["request_id"] == wrong_pw.headers["x-request-id"]     # A4
+```
+
+> 注意 A4 依赖 `RequestContextMiddleware` 在响应上写 `X-Request-ID`（`app/core/middleware.py` 现状已如此）。若将来该中间件被移除，A4 要同步删掉，否则会变成"测试断言了一个不存在的头"。
 
 ---
 
@@ -883,7 +917,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | 10 | P | 伪造/过期/已撤销 Cookie | 401 | `unauthenticated` | 四种成因同形（§10） |
 | 11 | P | 携带任何"开发身份相关"的请求头 / 查询参数 | 401（**完全不读取**） | — | 身份只从会话来；请求里自报的标识一律不采信（§2 铁律） |
 
-### 13.3 Cookie 状态细分（都应是 401，且响应逐字节一致）
+### 13.3 Cookie 状态细分（都应是 401，且响应除 `request_id` 外逐字段一致）
 
 | Cookie 状态 | HTTP | 清除 Cookie | 服务端日志 |
 |---|---|---|---|
@@ -895,7 +929,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | 已撤销（退出） | 401 | ✅ | `auth.session.revoked(logout)` |
 | 已撤销（改密被踢） | 401 | ✅ | `auth.session.revoked(password_change)` |
 
-> "逐字节一致"指**响应体**与状态码；`Set-Cookie` 是否存在会有差异（缺失时不必发清除指令）。这不算侧信道：攻击者本来就不知道对方的 Cookie 状态。
+> "逐字段一致"指**响应体（`request_id` 除外）**与状态码，断言写法与排除项见 §10.5；`Set-Cookie` 是否存在会有差异（缺失时不必发清除指令）。这不算侧信道：攻击者本来就不知道对方的 Cookie 状态。
 
 ### 13.4 必须有的回归测试（锁死行为，防止将来"顺手"放宽）
 
@@ -960,7 +994,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | 篡改 `user_id` / `public_id` 不能跨用户 | 请求体塞 `user_id`/`public_id` → 422（`extra="forbid"`）；A 的会话拿 B 的 `item_id` → 404；A 的会话 `PATCH`/`DELETE` B 的 item → 404 |
 | 篡改 Cookie 不能越权 | 随机令牌 / 改一个字符 / 空值 / 长度 42 或 44 / 含 `=` 填充 → 全部 401 且响应体一致 |
 | 令牌四种失效 | 空闲过期 / 绝对过期 / 退出撤销 / 改密撤销 → 均 401；**日志中的成因不同、响应中相同** |
-| 登录有测试 | 正确凭据 → 200 + `Set-Cookie`（`HttpOnly` 断言用 `Set-Cookie` 原文，客户端读不到）+ 响应体含 `csrf_token`；错误密码 → 401；不存在邮箱 → 与错误密码**响应体逐字节相同** |
+| 登录有测试 | 正确凭据 → 200 + `Set-Cookie`（`HttpOnly` 断言用 `Set-Cookie` 原文，客户端读不到）+ 响应体含 `csrf_token`；错误密码 → 401；不存在邮箱 → 与错误密码**除 `request_id` 外逐字段相等**（断言写法与排除项见 §10.5，**不要写"逐字节相同"** —— 那必然红灯） |
 | 退出有测试 | 退出后同一 Cookie 再请求 → 401；重复退出 → 204（幂等）；**无会话退出 → 204 且不需要 CSRF** |
 | 过期/撤销有测试 | 改密后其他会话 401、当前会话 200；`DELETE /auth/sessions/{id}` 只能撤自己的；撤别人的 → 404 |
 | 会话固定 | 登录前手工塞一个 Cookie → 登录后返回的是**不同**令牌；登录流程不读取任何客户端提供的会话标识 |
@@ -1026,7 +1060,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | `ItemRepository` | ❌ 不改 | 隔离逻辑已正确，认证只是让 `UserContext` 来源变了 |
 | `items` 路由与 schemas | ❌ 不改 | 自动受保护 |
 | `app/services/identity.py::resolve_user_context` | ✅ **签名会变**（不是"只换实现"） | 现签名 `(session: Session)` 读不到 Cookie，T7 必须改为可访问 `Request`；`app/api/deps.py::get_user_context` 需同步传参。**本行修正了此前"只替换实现"的说法**——签名不变就取不到 Cookie，任务不可实现 |
-| `errors.py` 异常处理器 | ❌ 不改 | 新增错误类继承 `AppError` 即可 |
+| `errors.py` 异常处理器 | ✅ **需要改**（2026-10-25 已完成） | 原判断"❌ 不改"是**错的**：`AuthenticationRequired` 是 401 的唯一出口，而会话 Cookie 是 `HttpOnly`、前端 JS 删不掉，只能由服务端在 401 上下发 `Set-Cookie: ...; Max-Age=0`。已给 `AppError` 增加可选 `headers`（默认 `None`，现有调用零改动），`_app_error_handler` 透传给 `JSONResponse`；回归测试 `apps/api/tests/test_error_headers.py`（3 例，改动前必红）。响应信封形状不变 |
 | `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试 |
 | 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划 | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
 | `sessions` / `auth_identities` | ✅ 新增 | 一次迁移 |
