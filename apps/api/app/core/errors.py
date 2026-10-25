@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -23,7 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 class AppError(Exception):
-    """业务异常基类。抛出它即可得到结构化的错误响应。"""
+    """业务异常基类。抛出它即可得到结构化的错误响应。
+
+    `headers` 用于让某一类错误附带必须随响应下发的头。当前唯一的使用场景是
+    401：会话 Cookie 是 `HttpOnly`，前端删不掉，只能由服务端在 401 上下发
+    `Set-Cookie: ...; Max-Age=0` 来清除。默认 `None`，因此现有调用无需改动。
+    """
 
     status_code: int = 500
     code: str = "internal_error"
@@ -36,9 +42,11 @@ class AppError(Exception):
         details: Any = None,
         code: str | None = None,
         status_code: int | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         self.message = message or self.message
         self.details = details
+        self.headers: Mapping[str, str] | None = headers
         if code:
             self.code = code
         if status_code:
@@ -91,7 +99,11 @@ def _body(code: str, message: str, details: Any = None) -> dict[str, Any]:
 
 async def _app_error_handler(_: Request, exc: AppError) -> JSONResponse:
     logger.warning("business error: code=%s message=%s", exc.code, exc.message)
-    return JSONResponse(status_code=exc.status_code, content=_body(exc.code, exc.message, exc.details))
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_body(exc.code, exc.message, exc.details),
+        headers=exc.headers,
+    )
 
 
 async def _http_error_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
