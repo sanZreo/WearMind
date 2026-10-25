@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import pytest
 from app.core.errors import AppError, register_exception_handlers
 from app.services.session_renewal import renew_last_seen
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Response
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -197,5 +197,53 @@ def _probe_app(session: Session, session_id: int) -> FastAPI:
     def probe() -> dict[str, str]:
         session.execute(text("INSERT INTO probe_writes (note) VALUES ('路由写入')"))
         raise AppError("路由失败", status_code=400, code="probe_failure")
+
+    return app
+
+
+# ---------------------------------------------------------------------------
+# 顺序纪律："commit 成功"是"可以发 Set-Cookie"的前置条件
+# ---------------------------------------------------------------------------
+
+
+def test_set_cookie_is_emitted_only_when_renewal_hit(harness: _Harness) -> None:
+    """连续两次请求：第一次命中 → 有 `Set-Cookie`；第二次未命中 → **必须没有**。
+
+    这条是设计文档 §7.2 "两个时钟同步"的守门测试：
+    如果"未命中"也发 `Set-Cookie`，浏览器的过期时间会一直往后推，
+    而服务端的 `last_seen_at` 不动 —— 用户最终在看似"刚用过"的状态下被踢。
+    """
+    _seed(harness, 1, minutes_ago=30)
+    app = _session_probe_app(harness.session)
+
+    with TestClient(app) as client:
+        first = client.get("/probe/session/1")
+        second = client.get("/probe/session/1")
+
+    # 第一次：陈旧 → 命中 → 续期 + 下发 Cookie
+    assert first.json() == {"renewed": True}
+    assert "set-cookie" in first.headers
+    assert "wm_session=" in first.headers["set-cookie"]
+
+    # 第二次：5 分钟内 → 未命中 → 不下发 Cookie（否则就是"永远续期"）
+    assert second.json() == {"renewed": False}
+    assert "set-cookie" not in second.headers
+
+
+def _session_probe_app(session: Session) -> FastAPI:
+    """最小应用：把 `renew_last_seen` 的返回值接到 `Set-Cookie` 上。
+
+    真实的接线（T7）会由 `resolve_user_context` 返回"是否续期"，路由层据此写 Cookie
+    或把清除指令交给 `AppError(headers=...)`。这里用 20 行复刻同一条纪律，
+    以便在**没有认证路由**的今天就能把"未命中不许发 Cookie"钉死。
+    """
+    app = FastAPI()
+
+    @app.get("/probe/session/{sid}")
+    def read_with_session(sid: int, response: Response) -> dict[str, bool]:
+        renewed = renew_last_seen(session, sid)
+        if renewed:
+            response.set_cookie("wm_session", "rotated", max_age=604800, httponly=True)
+        return {"renewed": renewed}
 
     return app
