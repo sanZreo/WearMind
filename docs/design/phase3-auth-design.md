@@ -628,7 +628,12 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 **三条通用规则（写在依赖里，不在每个路由里重复判断）**
 
 1. **写方法（除 `GET`/`HEAD`/`OPTIONS`）一律要求 `Origin`，缺失即 403。** 不存在"没有 `Origin` 就放行"的分支。
-2. **只要请求携带了会话 Cookie 且写方法 → 必须带 `X-CSRF-Token`。** 无例外、无"内部调用"豁免。
+2. **已成功解析出有效会话时，写请求才要求 `X-CSRF-Token`。** 限定语是"已解析出"而不是"带了 Cookie"：
+   若 Cookie 残留但会话已过期/已撤销，解析结果是"无身份"，此时若仍要求 CSRF 头，客户端会拿到
+   **403 `csrf_token_missing`** 而不是 **401** —— 前端按 403 去"重取令牌"，而 `/auth/csrf` 本身需要会话、
+   同样返回 401，于是陷入"重取令牌 → 再写 → 又 403"的循环，**永远看不到"该重新登录"这个信号**。
+   （登录接口本身不需要 CSRF 令牌，所以不是硬锁死，而是让客户端在错误的错误码上打转。）
+   解析出有效会话之后没有任何豁免：无"内部调用"、无"同源就放过"。
 3. **`X-Requested-With`、`Referer`、自定义 `X-Client-*` 头都不作为防护依据** —— 都能被非浏览器客户端自由设置，把它们当防护等于没有防护。
 
 **非浏览器客户端（`curl` / 脚本 / 未来的 CLI）的安全边界**
@@ -883,7 +888,7 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 |---|---|
 | 配置层 | **保持现状**：`APP_ENV=production` + `DEV_USER_ENABLED=true` → 启动即失败（`ValueError`），补回归测试锁死 |
 | 解析层 | **先解析会话；只有在"完全没有会话 Cookie"时，才允许回落到开发身份**（且仍需三重环境门禁） |
-| 输出层 | `/health` 与启动日志暴露 `auth_mode`（`session` / `development_identity` / `unauthenticated`），让"当前到底是什么模式"永远可见 |
+| 输出层 | `/health` 与启动日志暴露**进程级** `auth_mode`（`development_identity` / `unauthenticated` 两值），让"这个实例允许什么身份来源"永远可见；**单次请求**用了哪种身份记在 `UserContext.origin`（`development_identity` / `authenticated`），由审计日志输出为 `identity_source`。**不要**把 `session` 塞进 `auth_mode` —— 那是范畴错误（§15.1） |
 | 测试层 | 见下表；`APP_ENV=test` 下开发身份**默认关闭**，需要时用显式 fixture 打开 |
 
 > 设计取舍：**保留**开发身份而不是删掉。理由：Phase 4/5 要写上传与前端，每次调试都真登录一遍会显著拖慢；而它的风险已被三重门禁压到"配置写错才可能触发"，且 `production` 下启动即失败，不是静默放行。
@@ -899,19 +904,36 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 
 所以断言必须**按环境分开写**，不能写成一句"没有 Cookie 必然 401"。
 
+#### 13.1.1 `APP_ENV` 的实际取值域，以及 `DEV_USER_ENABLED=true` 时的真实行为
+
+`AppEnv`（`apps/api/app/core/config.py:19-22`）**只有三个值**：`development` / `staging` / `production`。
+**不存在 `test`** —— 设 `APP_ENV=test` 会让 `Settings` 在构造期就失败，进程起不来（不会静默降级成 development）。
+这一点必须写清，否则测试里"用 `APP_ENV=test` 表示测试环境"会得到一个连进程都没有的场景。
+
+| 环境 | `DEV_USER_ENABLED=true` 时的实际行为 |
+|---|---|
+| `development` | 开发身份生效（三条件满足时） |
+| `staging` | **能启动**，但 `app_env is AppEnv.development` 为假 → 开发身份**不生效**，需要身份的接口一律 401 |
+| `production` | **启动即失败**（`_guard_development_identity` 抛 `ValueError`） |
+| `test` | **不存在此枚举值**；设 `APP_ENV=test` 会导致启动失败 |
+
+> 因此 §13.2 矩阵里的 "T（pytest 测试环境）"**不是第四个 `APP_ENV` 值**：pytest 运行时用的是
+> `APP_ENV=development` + `DEV_USER_ENABLED=false`（`conftest._clean_env` 就是这么设的），
+> 等价于矩阵里的环境 N。写测试时不要发明 `APP_ENV=test`。
+
 ### 13.2 环境 × 凭据 完整矩阵
 
 四种环境：**D**（development + 开发身份启用）、**N**（development/test 但开发身份关闭）、**T**（pytest 测试环境）、**P**（production）。
 
-| # | 环境 | 请求携带 | 受保护接口（`/items`）期望 | `auth_mode` | 关键理由 |
+| # | 环境 | 请求携带 | 受保护接口（`/items`）期望 | 请求级身份来源（`ctx.origin`） | 关键理由 |
 |---|---|---|---|---|---|
 | 1 | D | 无 Cookie | **200**，`user_id` = `DEV_USER_PUBLIC_ID` 对应者 | `development_identity` | 开发便利，唯一允许"无凭据即身份"的分支 |
-| 2 | D | 合法会话 Cookie | **200**，按该会话的用户 | `session` | 会话优先于开发身份（不能让开发身份覆盖真实登录） |
+| 2 | D | 合法会话 Cookie | **200**，按该会话的用户 | `authenticated` | 会话优先于开发身份（不能让开发身份覆盖真实登录） |
 | 3 | D | **无效** Cookie（伪造/过期/已撤销） | **401**，并附清除 Cookie | `unauthenticated` | **不回落**到开发身份：回落会让"带坏 Cookie"变成"静默换身份"，掩盖真实故障 |
-| 4 | D | 有效 Cookie，但 CSRF 缺失（写请求） | **403**（先 401 才轮到 403 的判断也成立，见 §7.3） | `session` | 开发身份不能豁免 CSRF |
+| 4 | D | 有效 Cookie，但 CSRF 缺失（写请求） | **403**（先 401 才轮到 403 的判断也成立，见 §7.3） | `authenticated` | 开发身份不能豁免 CSRF |
 | 5 | N | 无 Cookie | **401** `authentication_required` | `unauthenticated` | 这就是 v1 那条结论真正适用的范围 |
-| 6 | N | 合法会话 Cookie | **200** | `session` | 认证路径在开发环境同样要能测 |
-| 7 | T（pytest 默认） | 任意 | 由 fixture 显式注入会话或开关开发身份；**默认等价于 N** | — | 避免测试"碰巧因为开发身份而通过" |
+| 6 | N | 合法会话 Cookie | **200** | `authenticated` | 认证路径在开发环境同样要能测 |
+| 7 | T（pytest 默认，**不是 `APP_ENV=test`**，见 §13.1.1） | 任意 | 由 fixture 显式注入会话或开关开发身份；**默认等价于 N** | — | 避免测试"碰巧因为开发身份而通过" |
 | 8 | P + `DEV_USER_ENABLED=true` | 任意 | **进程启动失败**（`ValueError`），请求永远到不了路由 | — | 配置层拦截，不是请求层 |
 | 9 | P | 无 Cookie | 401 | `unauthenticated` | — |
 | 10 | P | 伪造/过期/已撤销 Cookie | 401 | `unauthenticated` | 四种成因同形（§10） |
@@ -940,7 +962,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | 环境 D 带坏 Cookie | 401，**不是** 200 |
 | 环境 N 无 Cookie | 401 |
 | 生产环境 + 任意 Cookie | 401，且日志 `auth_mode=unauthenticated` |
-| `/health` | 始终 200，三种 `auth_mode` 都能被读到 |
+| `/health` | 始终 200；**进程级 `auth_mode` 只有两种取值**（`development_identity` / `unauthenticated`），三种情况（D / N / P）都必须能被如实读到。**不要**断言第三种取值 `session` —— 它不存在（§13.1.1、§15.1） |
 
 ---
 
@@ -971,16 +993,41 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 |---|---|---|---|
 | T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并定 `AUTH_HASH_CONCURRENCY`（§8.1）；`normalize_email()` / `validate_email_shape()` | — |
 | T2 | 数据模型 | `AuthIdentity` / `Session` 模型 + Alembic 迁移（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`；含 `upgrade`/`downgrade`） | T1 |
-| T3 | 会话服务 | `app/services/session_service.py`：`issue` / `resolve`（四判据写在 SQL 里）/ `revoke` / `revoke_others` / `renew`（**条件 UPDATE 返回 rowcount**）/ `purge_expired`；令牌生成与 `SHA-256` | T2 |
+| T3 | 会话服务 | `app/services/session_service.py`：`issue` / `resolve`（四判据写在 SQL 里）/ `revoke` / `revoke_others` / `renew`（**条件 UPDATE 返回 rowcount**）/ `purge_expired`；令牌生成与 `SHA-256`。**续期的事务边界已单独落地**在 `app/services/session_renewal.py::renew_last_seen`（S1 裁决 A，见 §15.1），T3 的 `renew` 必须复用它、**不得另写一份 commit 逻辑** | T2 |
 | T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
 | T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化 | T4 |
 | T6 | 限流 | `RateLimiter` 协议 + `MemoryRateLimiter`（滑动窗口 + 退避，**时钟注入**）+ `Depends` 注入 + key 构造集中 | T4 |
-| T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名按 `COOKIE_NAME_PREFIX` **只认当前环境一个**（§9.1，生产不读无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`；`auth_mode` 三值 | T3, T4 |
+| T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名按 `COOKIE_NAME_PREFIX` **只认当前环境一个**（§9.1，生产不读无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`，会话分支用 `origin=UserOrigin.authenticated`；**进程级 `auth_mode` 保持两值**（`session` 不是进程级事实，它是单请求的身份来源），请求级来源记入 `UserContext.origin`（T7 起出现 `authenticated`），审计日志输出 `identity_source`；**续期必须调用 `session_renewal.renew_last_seen`**（§15.1） | T3, T4 |
 | T8 | CSRF 令牌与来源校验 | 令牌生成/校验纯函数（HMAC，key = `token_hash`）；`require_origin` 依赖；`require_csrf` 依赖；按 §9.6 矩阵挂载；**CORS 收敛（强制项）**：把 `apps/api/app/main.py` 的 `allow_headers=["*"]` 改为显式列表（至少 `Content-Type`、`X-CSRF-Token`），`allow_credentials=True` 保留但不得与任何 `*` 通配并存；补 `Vary: Origin` 与 `no-store`（§9.2 现状偏差） | T3, T4 |
 | T9 | 审计与日志脱敏 | `redact()` 统一入口（四个头 + 令牌 + 邮箱）；结构化事件；聚合与 401/403 的成因区分只进日志 | T7 |
 | T10 | 测试 | 见 §16；含限流、CSRF、矩阵、脱敏四组 | 全部 |
 
 **顺序理由**：T1 先做是因为要先量出哈希的**耗时与并发内存**在目标机器上的实际值（机器的 CPU/内存决定参数），否则参数是拍脑袋的。T7 放后面是为了让认证逻辑先独立可测，再接进现有依赖链 —— 避免一上来就改动 104 项测试都依赖的入口。**T8 的令牌函数是纯函数，实际编码宜在 T4 之前先落地**（`/auth/csrf` 与登录响应都要用到），但**挂载到全局依赖**必须在 T4 的路由稳定之后，这样"谁需要令牌"由矩阵统一决定，而不是散落在各路由里。
+
+### 15.1 T3 的强制验收项：续期采用 A 方案（依赖层条件式 commit）及其失效条件
+
+2026-10-25 裁决：续期的提交放在**解析阶段**，而不是独立短事务。已落地的实现是
+`app/services/session_renewal.py::renew_last_seen(session, session_id) -> bool`：
+
+```
+rowcount == 1  →  commit()  →  True   →  上层才允许下发 Set-Cookie
+rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
+```
+
+> **A 方案的失效条件**：解析阶段只允许「续期」这一处写入。
+> 若将来新增任何第二个解析期写入（登录失败计数、`last_used_ip`、设备信息回填等），
+> 本方案会静默变成「连带提交」，**届时必须改用 B（独立短事务）**。
+> 此项须在 T3 的验收清单中逐项核对，不得只写注释。
+
+**T3 必须逐项勾选的验收清单**（少一项就说明 A 的前提已被破坏）：
+
+- [ ] `session_service.renew` 直接调用 `renew_last_seen`，**没有**第二处 `session.commit()`。
+- [ ] 解析阶段（`resolve` + `renew`，即 T7 的 `resolve_user_context` 全路径）**除续期外没有任何 INSERT/UPDATE/DELETE**；出现第二个写入 → 改用 B。
+- [ ] 冒烟断言：解析阶段结束后 `session.dirty` / `session.new` 为空（用 spy 或 `session.get_transaction()` 检查），确保没有"顺手"挂上去的变更。
+- [ ] `renew_last_seen` 的 5 个用例（`apps/api/tests/test_session_renewal.py`）在 T3 之后仍全绿；**若改成 B，这 5 个用例必须重写，不允许直接删**。
+- [ ] 提交失败时异常向上抛，调用方**不得**吞掉后继续发 `Set-Cookie`（§7.2 的"真空洞"）。
+
+**为什么不做 B（备查）**：B 每个请求额外占一条池连接（现状 `pool_size=5 + max_overflow=5 = 10`，单请求变 2 条，并发 6 就撞上限）；且 `conftest` 把 `DATABASE_URL` 置空，B 在测试里会直接 `RuntimeError`；独立连接是真提交，会让测试的事务回滚隔离失效。
 
 ---
 
@@ -1061,7 +1108,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | `items` 路由与 schemas | ❌ 不改 | 自动受保护 |
 | `app/services/identity.py::resolve_user_context` | ✅ **签名会变**（不是"只换实现"） | 现签名 `(session: Session)` 读不到 Cookie，T7 必须改为可访问 `Request`；`app/api/deps.py::get_user_context` 需同步传参。**本行修正了此前"只替换实现"的说法**——签名不变就取不到 Cookie，任务不可实现 |
 | `errors.py` 异常处理器 | ✅ **需要改**（2026-10-25 已完成） | 原判断"❌ 不改"是**错的**：`AuthenticationRequired` 是 401 的唯一出口，而会话 Cookie 是 `HttpOnly`、前端 JS 删不掉，只能由服务端在 401 上下发 `Set-Cookie: ...; Max-Age=0`。已给 `AppError` 增加可选 `headers`（默认 `None`，现有调用零改动），`_app_error_handler` 透传给 `JSONResponse`；回归测试 `apps/api/tests/test_error_headers.py`（3 例，改动前必红）。响应信封形状不变 |
-| `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试 |
+| `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试。**`auth_mode` 仍两值**（`development_identity` / `unauthenticated`），**不得**为展示 `session` 而改造它 —— `session` 是单请求事实，属于请求级的 `UserContext.origin`，不是进程配置（§13、§15.1） |
 | 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划 | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
 | `sessions` / `auth_identities` | ✅ 新增 | 一次迁移 |
 | 迁移 | ✅ 新增 1 个 revision | 需验证 `upgrade` → `downgrade` → `upgrade` 往返 |
@@ -1094,6 +1141,13 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 1. **注册必须比登录更严地限流**（5 次/小时/IP）：登录爆破只害一个账号，批量注册会灌爆 `users` 表。
 2. **邮箱规范化必须是唯一入口**：`normalize_email()` = `strip().lower()`，注册、登录、改密三处都走它，否则 `A@x.com` 与 `a@x.com` 会绕过唯一约束变成两个账号。
 3. **唯一冲突要映射成业务错误而不是 500**：`uq_auth_identities_provider_subject` 触发的 `IntegrityError` 必须在服务层捕获并转 `409 email_taken`；**不能**先 `SELECT` 再 `INSERT`（并发下会双写成功，靠数据库约束兜底才是对的）。
+
+### 18.4 2026-10-25 第二轮裁决（D8、D9）
+
+| # | 决策 | 结论 | 对实现的影响 |
+|---|---|---|---|
+| **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + 5 个用例；T3 必须复用，失效条件与逐项验收清单见 **§15.1** |
+| **D9** | `auth_mode` 是否三值 | **不拆成三值**：进程级 `auth_mode` 保持两值，请求级来源用 `UserContext.origin`（已有 `authenticated`），审计日志输出 `identity_source` | `config.py` / `health.py` **都不用改**；只影响 T7 构造 `UserContext` 与 T9 的日志字段（§13、§17） |
 
 ---
 
