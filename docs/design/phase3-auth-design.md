@@ -29,7 +29,7 @@
 | 身份载体 | `UserContext`（`frozen=True, slots=True`），含 `user_id` / `public_id` / `origin` | `apps/api/app/core/user_context.py` | ✅ 可直接复用，认证只需换解析来源 |
 | 身份来源 | 只有 `development_identity`，需 `APP_ENV=development` + `DEV_USER_ENABLED` + `DEV_USER_PUBLIC_ID` 三者同时成立 | `app/core/config.py::development_identity_allowed` | ⚠️ **不是认证** |
 | 生产环境防护 | `APP_ENV=production` 且 `DEV_USER_ENABLED=true` → `Settings` 构造期抛 `ValueError`，启动即失败 | `app/core/config.py::_guard_development_identity` | ✅ 已有，Phase 3 应保留并加回归测试 |
-| 身份解析入口 | `resolve_user_context(session)`，唯一 | `app/services/identity.py` | ✅ 只有一处要替换 |
+| 身份解析入口 | `resolve_user_context(session)`，唯一 | `app/services/identity.py` | ⚠️ 只有一处要改，但**签名会变**：它必须能拿到 `Request` 才读得到 Cookie（T7、§17） |
 | 依赖注入 | `get_user_context` → `UserContextDep`；仓储 `get_item_repository` | `app/api/deps.py` | ✅ 替换点已隔离 |
 | 数据隔离 | `ItemRepository` 所有查询强制带 `user_id`；跨用户访问返回 404 而非 403 | `app/repositories/item_repository.py` | ✅ Phase 2 已建好第一道防线 |
 | `users` 表 | `id` / `public_id` / `display_name` / 时间戳。**无 email、无密码、无令牌字段** | `app/models/user.py` | ❌ 需扩表或新增子表 |
@@ -38,7 +38,7 @@
 | 未认证行为 | `development_identity_allowed=False` 时抛 `AuthenticationRequired` → 401，**不会退化成默认用户** | `app/services/identity.py` | ✅ 已符合"未登录不能访问" |
 
 **结论：Phase 3 不需要动 `ItemRepository`、不需要动 `items` 路由、不需要动 `UserContext` 的语义。**
-只需要：① 新增凭据与会话表；② 新增认证路由；③ 把 `get_user_context` 的内部实现从"读配置"换成"读会话"。
+只需要：① 新增凭据与会话表；② 新增认证路由；③ 把 `get_user_context` 的实现从"读配置"换成"读会话"，**并让它底层的 `resolve_user_context` 能拿到 `Request`**（现签名只有 `session`，取不到 Cookie —— 见 T7、§17）。
 
 ### 1.1 当前部署形态对 Cookie 的影响（容易踩）
 
@@ -174,7 +174,7 @@
 | 多设备/多端管理 | 中 | ★★★ 天然按会话行管理 | ★ 只能靠 `jti` 黑名单曲线实现 | ★ 同 B | ★★ | ★★ |
 | 水平扩展（无状态） | 低 | ★★ 每次请求 1 次索引查询 | ★★★ | ★★★ | ★★ | ★★ |
 | 离线/断网可用 | 低 | ★ 需查库 | ★★★ | ★★★ | ★ | ★ |
-| 与现有代码契合度 | 中 | ★★★ 只换 `get_user_context` | ★★ 同 | ★★ | ★ 需新增账号绑定表 | ★ 需 HTTPS 强制 |
+| 与现有代码契合度 | 中 | ★★★ 只改 `get_user_context`（其底层签名会变） | ★★ 同 | ★★ | ★ 需新增账号绑定表 | ★ 需 HTTPS 强制 |
 | 用户可用性（本地单机） | 低 | ★★★ 邮箱密码即可 | ★★★ | ★★★ | ★★ 要跳转外部 | ★ 要生物识别设备 |
 | **加权结论** | | **✅ 选 A** | 次选 | ❌ 排除 | 后续可选 | 后续可选 |
 
@@ -230,7 +230,7 @@ GET /auth/csrf                  （需有效会话）
 
 1. **撤销是一行 `UPDATE ... SET revoked_at = now()`**，没有"令牌还在有效期内但我已踢人"的窗口。
 2. **没有签名密钥**，少一个必须轮换、必须保密的配置项。
-3. **改动面最小**：`UserContext` / `ItemRepository` / `items` 路由全部不动，只替换 `get_user_context` 的实现。
+3. **改动面最小**：`UserContext` / `ItemRepository` / `items` 路由全部不动，只改 `get_user_context` 及其底层 `resolve_user_context`（**后者的签名会变** —— 必须能拿到 `Request` 才读得到 Cookie，见 T7、§17。所以"零签名变更"这个说法不成立，改动仍局限在身份解析一处）。
 
 > 第 2 条的连带好处：会话一被撤销，CSRF 令牌的 HMAC 密钥（= 会话令牌哈希）就随会话失效，**不需要单独维护 CSRF 撤销列表** —— 见 §9.3。
 
@@ -491,7 +491,20 @@ SELECT id, user_id, issued_at, last_seen_at, absolute_expires_at
 | `Expires` | 不设置（只发 `Max-Age`，避免两者冲突） |
 
 > `__Host-` 前缀强制 `Secure` + `Path=/` + 无 `Domain`，浏览器会拒绝不合规的同名 Cookie —— 这是防"子域种 Cookie 覆盖"的低成本加固。开发环境因走 http，使用普通名 `wm_session`。
->
+
+**Cookie 名的读取规则（→ T7 必须实现）**
+
+运行时**只认当前环境对应的那一个名字**，由 `COOKIE_NAME_PREFIX` 决定：
+
+| `COOKIE_SECURE` | 只读这个名字 | 只写这个名字 |
+|---|---|---|
+| `false`（开发，`http://localhost`） | `wm_session` | `wm_session` |
+| `true`（生产，HTTPS） | `__Host-wm_session` | `__Host-wm_session` |
+
+**不得同时接受两个名字。** 若生产环境也读无前缀的 `wm_session`，攻击者控制的子域（如 `blog.example.com`）就能用 `Domain=example.com; name=wm_session` 种一个同名 Cookie 覆盖它，服务端照收 —— `__Host-` 前缀的全部收益当场归零。`__Host-` 之所以有效，正是因为浏览器**拒绝**任何带 `Domain` 的同名 Cookie；"两个名字都认"等于把这扇门重新打开，属于把加固措施自我抵消。
+
+> 副作用：环境切换时旧名字的 Cookie 不会被新代码读到（等于强制重新登录一次）。这是正确行为，不是 bug —— 不要为"平滑过渡"去加双名兼容。
+
 > **为什么不再需要第二个 Cookie**：CSRF 令牌不进 Cookie，就不存在"该不该 `HttpOnly`"的两难，也不存在父域暴露问题。少一个 Cookie 也少一处 `Max-Age` 需要与库同步的地方（§7.2 的两时钟问题只剩一个时钟）。
 
 ### 9.2 CORS
@@ -507,6 +520,8 @@ SELECT id, user_id, issued_at, last_seen_at, absolute_expires_at
 | 前端 | `fetch(..., { credentials: 'include' })` | 缺失则 Cookie 不会跨源携带 |
 
 > **CORS 配好了只说明"别的源读不到响应"，不说明"别的源发不出请求"** —— 这一点单独在 §9.7 展开，因为它是本项目最容易误判的地方。
+
+> **现状偏差（→ 必须由 T8 处理）**：`apps/api/app/main.py` 目前是 `allow_origins=settings.cors_origin_list` + `allow_credentials=True` + **`allow_headers=["*"]`**。`allow_headers` 用 `*` 时，带凭据的预检会把请求方声明的任意头原样放行，于是"哪些头允许跨源"这条约束形同不存在——将来任何人加一个敏感头（比如某种内部调试头）都自动可跨源发送，而没人会注意到。T8 必须把 `allow_headers` 收敛为显式列表（至少含 `Content-Type` 与 `X-CSRF-Token`），**移除 `["*"]`**；`allow_credentials=True` 保留，但它不能与任何 `*` 形式的通配并存。**本轮不改代码，仅记录为 T8 的强制产出。**
 
 ### 9.3 CSRF：`Origin` 校验 + 会话绑定令牌（v2 重写）
 
@@ -926,8 +941,8 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
 | T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化 | T4 |
 | T6 | 限流 | `RateLimiter` 协议 + `MemoryRateLimiter`（滑动窗口 + 退避，**时钟注入**）+ `Depends` 注入 + key 构造集中 | T4 |
-| T7 | 身份接入 | 改 `resolve_user_context`：**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`；`auth_mode` 三值 | T3, T4 |
-| T8 | CSRF 令牌与来源校验 | 令牌生成/校验纯函数（HMAC，key = `token_hash`）；`require_origin` 依赖；`require_csrf` 依赖；按 §9.6 矩阵挂载；CORS 显式配置（含 `Vary: Origin`、`no-store`） | T3, T4 |
+| T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名按 `COOKIE_NAME_PREFIX` **只认当前环境一个**（§9.1，生产不读无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`；`auth_mode` 三值 | T3, T4 |
+| T8 | CSRF 令牌与来源校验 | 令牌生成/校验纯函数（HMAC，key = `token_hash`）；`require_origin` 依赖；`require_csrf` 依赖；按 §9.6 矩阵挂载；**CORS 收敛（强制项）**：把 `apps/api/app/main.py` 的 `allow_headers=["*"]` 改为显式列表（至少 `Content-Type`、`X-CSRF-Token`），`allow_credentials=True` 保留但不得与任何 `*` 通配并存；补 `Vary: Origin` 与 `no-store`（§9.2 现状偏差） | T3, T4 |
 | T9 | 审计与日志脱敏 | `redact()` 统一入口（四个头 + 令牌 + 邮箱）；结构化事件；聚合与 401/403 的成因区分只进日志 | T7 |
 | T10 | 测试 | 见 §16；含限流、CSRF、矩阵、脱敏四组 | 全部 |
 
@@ -1010,6 +1025,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | `UserContext` | **仅加一个可选字段** `session_id: int \| None = None` | 现有构造调用（含测试）不受影响 |
 | `ItemRepository` | ❌ 不改 | 隔离逻辑已正确，认证只是让 `UserContext` 来源变了 |
 | `items` 路由与 schemas | ❌ 不改 | 自动受保护 |
+| `app/services/identity.py::resolve_user_context` | ✅ **签名会变**（不是"只换实现"） | 现签名 `(session: Session)` 读不到 Cookie，T7 必须改为可访问 `Request`；`app/api/deps.py::get_user_context` 需同步传参。**本行修正了此前"只替换实现"的说法**——签名不变就取不到 Cookie，任务不可实现 |
 | `errors.py` 异常处理器 | ❌ 不改 | 新增错误类继承 `AppError` 即可 |
 | `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试 |
 | 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划 | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
