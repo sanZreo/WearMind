@@ -1,0 +1,201 @@
+"""S1（裁决 A：依赖层条件式 commit）的事务语义测试。
+
+## 为什么这些测试必须存在
+
+续期的两种错误都**不会报错**，只会安静地错：
+
+1. **不提交**（原来的缺陷）：`last_seen_at` 永远不前进，用户在空闲 7 天后被踢，
+   日志里只有一条 `idle_expired`，看起来像"用户确实很久没来"；
+2. **无条件提交**：解析阶段挂着的任何待提交写入都会被一起提交，其中可能包括
+   路由写到一半就抛异常的半成品数据 —— 用户收到 500，数据却变了。
+
+所以这里断言的不是"函数返回 True"，而是**事务边界**：什么时候必须提交、
+什么时候**绝不能**提交。为此测试不用 `db_session` 夹具（它把 Session 绑在
+永不提交的外层事务上，`commit()` 退化成 SAVEPOINT 释放，两种错误都无法区分），
+而是自建一条**独立连接**，让 `commit()` 是货真价实的提交。
+
+## 关于 `sessions` 表
+
+Phase 3 的数据模型还没建迁移（本轮明确禁止建迁移），所以测试用**当前连接的临时表**
+承载它：临时表只存在于本连接（`pg_temp`），不影响 schema、不影响其它会话、
+连接关闭即消失。临时表在 `search_path` 中优先于 `public`，因此被测代码里未限定
+schema 的 `UPDATE sessions` 会自然命中它 —— **不需要为测试修改生产 SQL**。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+from app.core.errors import AppError, register_exception_handlers
+from app.services.session_renewal import renew_last_seen
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session
+
+_DDL = (
+    (
+        "CREATE TEMPORARY TABLE sessions ("
+        "  id BIGINT PRIMARY KEY,"
+        "  last_seen_at TIMESTAMPTZ NOT NULL"
+        ")"
+    ),
+    "CREATE TEMPORARY TABLE probe_writes (note TEXT NOT NULL)",
+)
+
+
+@dataclass
+class _Harness:
+    """一条独立连接 + 一个"commit 即真提交"的 Session。"""
+
+    conn: Connection
+    session: Session
+
+
+@pytest.fixture
+def harness(db_engine: Engine) -> _Harness:
+    conn = db_engine.connect()
+    for ddl in _DDL:
+        conn.execute(text(ddl))
+    conn.commit()
+    # `join_transaction_mode="control_fully"` 不是随手写的：默认的
+    # `conditional_savepoint` 在"连接上已经有一个隐式事务"时会把 `commit()`
+    # 降级成 SAVEPOINT 释放（只要测试里先用 conn 读了一次就会触发），
+    # 于是"续期提交了"与"路由写入没提交"又变得无法区分。
+    # `control_fully` 让 Session 独占事务，与生产里 sessionmaker 的语义一致。
+    session = Session(bind=conn, expire_on_commit=False, join_transaction_mode="control_fully")
+    h = _Harness(conn=conn, session=session)
+    try:
+        yield h
+    finally:
+        session.close()
+        conn.rollback()
+        conn.close()
+
+
+def _seed(h: _Harness, session_id: int, minutes_ago: int) -> None:
+    h.session.execute(
+        text(
+            "INSERT INTO sessions (id, last_seen_at)"
+            " VALUES (:sid, now() - (:m * interval '1 minute'))"
+        ),
+        {"sid": session_id, "m": minutes_ago},
+    )
+    h.session.commit()
+
+
+def _is_fresh(h: _Harness, session_id: int) -> bool:
+    """`last_seen_at` 是否在最近一分钟内（= 续期发生过）。"""
+    return bool(
+        h.conn.execute(
+            text("SELECT last_seen_at > now() - interval '1 minute' FROM sessions WHERE id = :sid"),
+            {"sid": session_id},
+        ).scalar_one()
+    )
+
+
+def _probe_count(h: _Harness) -> int:
+    return int(h.conn.execute(text("SELECT count(*) FROM probe_writes")).scalar_one())
+
+
+# ---------------------------------------------------------------------------
+# 基本语义
+# ---------------------------------------------------------------------------
+
+
+def test_renews_and_commits_when_stale(harness: _Harness) -> None:
+    """超过阈值 → 命中 → **真的提交了**（rollback 之后仍然有效）。"""
+    _seed(harness, 1, minutes_ago=10)
+    assert _is_fresh(harness, 1) is False, "前置条件：这条会话应当已经陈旧"
+
+    assert renew_last_seen(harness.session, 1) is True
+
+    # 关键一步：回滚掉之后仍未失效，说明续期走的是真提交而不是"SAMEPOINT 释放"
+    harness.conn.rollback()
+    assert _is_fresh(harness, 1) is True
+
+
+def test_skips_within_threshold(harness: _Harness) -> None:
+    """阈值内 → 不命中 → 不写、不提交（否则每个请求都是一次写放大）。"""
+    _seed(harness, 1, minutes_ago=0)
+    harness.session.execute(
+        text("UPDATE sessions SET last_seen_at = now() - interval '10 seconds' WHERE id = 1")
+    )
+    harness.session.commit()
+    before = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+
+    assert renew_last_seen(harness.session, 1) is False
+
+    after = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+    assert after == before
+
+
+def test_unknown_session_is_not_an_error(harness: _Harness) -> None:
+    """会话不存在/已撤销 → 返回 False，不抛异常（对客户端而言与"还没到阈值"无区别）。"""
+    assert renew_last_seen(harness.session, 999) is False
+
+
+# ---------------------------------------------------------------------------
+# 事务边界（本方案的核心价值）
+# ---------------------------------------------------------------------------
+
+
+def test_unrelated_pending_write_survives_only_if_we_commit(harness: _Harness) -> None:
+    """**没命中时绝不能提交**：否则解析阶段的第二个写入会被顺带提交。
+
+    这条用一个"待提交的无关写入"当探针：不命中却提交 → 探针落库 → 红灯。
+    这正是 A 方案失效条件的守门测试（设计文档 T3 验收项）。
+    """
+    _seed(harness, 1, minutes_ago=0)
+    harness.session.execute(text("INSERT INTO probe_writes (note) VALUES ('解析期第二个写入')"))
+
+    assert renew_last_seen(harness.session, 1) is False
+
+    harness.conn.rollback()  # 请求结束时丢弃未提交内容
+    assert _probe_count(harness) == 0
+
+
+def test_route_failure_keeps_renewal_but_discards_route_writes(harness: _Harness) -> None:
+    """**核心用例**：路由抛异常时，续期仍在、路由写入没了。
+
+    顺序：依赖（解析阶段）续期并提交 → 路由写库 → 路由抛异常 → 请求结束丢弃未提交内容。
+    若续期没有真的提交，`_is_fresh` 会是 False；若续期把路由写入一起提交了，
+    `_probe_count` 会是 1 —— 两种错误各被一条断言钉住。
+    """
+    _seed(harness, 1, minutes_ago=30)
+
+    app = _probe_app(harness.session, session_id=1)
+    with TestClient(app) as client:
+        response = client.post("/probe")
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "probe_failure"
+
+    # 等价于 get_db_session 的 finally: session.close() —— 未提交的路由写入被丢弃
+    harness.conn.rollback()
+
+    assert _probe_count(harness) == 0, "路由写入必须被丢弃"
+    assert _is_fresh(harness, 1) is True, "解析阶段的续期必须已经落库"
+
+
+def _probe_app(session: Session, session_id: int) -> FastAPI:
+    """最小应用：依赖里续期，路由先写库再抛异常（顺序与真实请求一致）。"""
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    def renew_identity() -> None:
+        # 真实的调用点在 T7 的 resolve_user_context；这里复刻"解析阶段续期"的时序
+        renew_last_seen(session, session_id)
+
+    @app.post("/probe", dependencies=[Depends(renew_identity)])
+    def probe() -> dict[str, str]:
+        session.execute(text("INSERT INTO probe_writes (note) VALUES ('路由写入')"))
+        raise AppError("路由失败", status_code=400, code="probe_failure")
+
+    return app
