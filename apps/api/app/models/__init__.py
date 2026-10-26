@@ -14,14 +14,22 @@ Alembic 的 `target_metadata` 只包含「已经被 import 过的」模型类。
 from __future__ import annotations
 
 from app.db.base import Base, TimestampMixin
+from app.models.auth_identity import AuthIdentity
+from app.models.auth_session import Session
 from app.models.enums import ItemCategory
 from app.models.item import Item
 from app.models.user import User
 
+#: ⚠️ `Session` 这个名字与 `sqlalchemy.orm.Session` 同名（表名 `sessions`，
+#: 类名按设计文档 §15 就叫 `Session`）。同时需要两者的模块必须显式重命名其中一个，
+#: 例如 `from sqlalchemy.orm import Session as DbSession`。
+#: 这里不改成 `AuthSession`：类名是设计的一部分，改名字会让文档与代码对不上。
 __all__ = [
+    "AuthIdentity",
     "Base",
     "Item",
     "ItemCategory",
+    "Session",
     "TimestampMixin",
     "User",
 ]

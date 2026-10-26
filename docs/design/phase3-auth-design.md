@@ -249,6 +249,8 @@ GET /auth/csrf                  （需有效会话）
 
 ### 6.2 `auth_identities`
 
+> **已迁移（2026-10-26 / T2）：revision `af37d9912ee1`。** 实现见 `apps/api/app/models/auth_identity.py`。数据库里的约束名与本表逐字一致：`uq_auth_identities_provider_subject`、`ck_auth_identities_provider_valid`、`ck_auth_identities_secret_required`、`ix_auth_identities_user_id`、`fk_auth_identities_user_id_users`（`ON DELETE CASCADE`）。`alembic check` exit 0 证明模型元数据与库结构零漂移。**`UNIQUE (user_id, provider)` 没有加**（决策 D15，§18.6）。
+
 | 字段 | 类型 | 约束 | 理由 |
 |---|---|---|---|
 | `id` | `BIGINT` | PK, `IDENTITY` | 与 `users` / `items` 一致 |
@@ -271,6 +273,14 @@ GET /auth/csrf                  （需有效会话）
 > 邮箱是否 `CITEXT`：不引入扩展。统一在应用层 `normalize_email()`（`strip().lower()`）后再写入 `subject`，并把该函数作为唯一入口 —— 否则 `A@x.com` 与 `a@x.com` 会变成两个账号。
 
 ### 6.3 `sessions`
+
+> **已迁移（2026-10-26 / T2）：revision `af37d9912ee1`。** 实现见 `apps/api/app/models/auth_session.py`。下表的字段清单之外有三处**已裁决**的落地细节，不属于"擅自扩展"（决策 D13 / D14 / D15，见 §18.6）：
+>
+> 1. **不继承 `TimestampMixin`**，因此没有 `created_at` / `updated_at`。理由不是"少两列更简洁"：`TimestampMixin` 的 `onupdate=now()` 只在 **ORM UPDATE** 里写入（见 `app/db/base.py`），而滑动续期走原生条件 UPDATE（`app/services/session_renewal.py`）。多这两列会让 `updated_at` 长期停在签发时刻、`last_seen_at` 却每天前进 —— 排障时看到"三十天没更新"会得出完全错误的结论。
+> 2. 增加 `ck_sessions_revocation_fields_consistent`：`(revoked_at IS NULL) = (revoked_reason IS NULL)`。只写一个字段时最危险的一侧是"有 `revoked_reason` 但没有 `revoked_at`" —— 四判据里的 `revoked_at IS NULL` 仍成立，会话**看起来还是活的**。
+> 3. 不加 `UNIQUE (user_id, provider)`：本表的结构意图是一个用户挂多条身份，加了会堵死将来"换邮箱 / 绑第二个密码"。
+>
+> **本表未规定 `server_default` 的三列**（`issued_at` / `last_seen_at` / `absolute_expires_at`）刻意**不设默认值**：文档只写了 `NOT NULL`。T3 签发时显式赋值，漏赋值会被 `NOT NULL` 直接拦住，而不是被默认值悄悄填成某个"看起来合理"的时间。
 
 | 字段 | 类型 | 约束 | 理由 |
 |---|---|---|---|
@@ -1054,7 +1064,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 | 编号 | 任务 | 主要产出 | 依赖 |
 |---|---|---|---|
 | T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并**定下** `AUTH_HASH_CONCURRENCY`（§8.1，实测见 §8.2）；`normalize_email()` / `validate_email_shape()`（规则口径见 §6.4.1）。**配置字段与并发信号量不在 T1，移到 T5**（§8.3，决策 D11） | — |
-| T2 | 数据模型 | `AuthIdentity` / `Session` 模型 + Alembic 迁移（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`；含 `upgrade`/`downgrade`） | T1 |
+| T2 | 数据模型 | **2026-10-26 已完成**（revision `af37d9912ee1`，`down_revision=6efff137cb6c`）：`apps/api/app/models/auth_identity.py`（`AuthIdentity`）、`apps/api/app/models/auth_session.py`（`Session`，表 `sessions`）+ 一次迁移建两表（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`、`ck_sessions_revocation_fields_consistent`；含 `upgrade`/`downgrade`）；`upgrade → downgrade -1 → upgrade` 往返与 `alembic check` 均通过；新增 34 项测试（模型契约 14 + 数据库行为 20）。**未做真实双连接并发测试**（D16） | T1 |
 | T3 | 会话服务 | `app/services/session_service.py`：`issue` / `resolve`（四判据写在 SQL 里）/ `revoke` / `revoke_others` / `renew`（**条件 UPDATE 返回 rowcount**）/ `purge_expired`；令牌生成与 `SHA-256`。**续期的事务边界已单独落地**在 `app/services/session_renewal.py::renew_last_seen`（S1 裁决 A，见 §15.1），T3 的 `renew` 必须复用它、**不得另写一份 commit 逻辑** | T2 |
 | T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
 | T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化；**`Settings.auth_hash_concurrency`（默认 4，范围 1–4，启动期校验）+ 密码哈希并发信号量**（§8.3，决策 D11：两者必须同时落地，不得只加配置不接线） | T4 |
@@ -1152,10 +1162,10 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 |---|---|
 | 422 不回显输入 | `{"password":"short"}` → 响应全文不含 `short` |
 | CORS | 预检请求（`OPTIONS`）对白名单外来源不返回 `Access-Control-Allow-Origin`；带凭据时不返回 `*` |
-| 迁移往返 | `alembic upgrade head` → `downgrade -1` → `upgrade head` 均成功，且 `items` 数据不受影响 |
-| 现有 104 项测试 | 全部保持通过（`UserContext` 只加可选字段，构造调用不受影响） |
+| 迁移往返 | ✅ **T2 已验证**（2026-10-26）：`alembic upgrade head` → `downgrade -1` → `upgrade head` 均成功，且 `users` / `items` 的结构指纹在往返前后逐字节相同（列、类型、可空、默认、约束、索引） |
+| 现有测试 | 全部保持通过。T2 完成时基线为 **214 项**（T1 的 180 项 + T2 新增 34 项：模型契约 14、数据库行为 20；同时 `test_model_registry` 由 5 项扩到 19 项） |
 
-**测试隔离**：沿用 Phase 2 的外层事务 + `Session(bind=connection)` 方案（`join_transaction_mode=conditional_savepoint`），保证测试零残留。新增表加入清理与 `TRUNCATE` 顺序；**唯一约束相关的测试必须真的走到 `IntegrityError`**（不能只测应用层分支），否则并发那条结论没被验证。
+**测试隔离**：沿用 Phase 2 的外层事务 + `Session(bind=connection)` 方案（`join_transaction_mode=conditional_savepoint`），保证测试零残留。**新表不需要任何清理机制**：隔离靠"外层事务最终 rollback"，`auth_identities` / `sessions` 与 `users` / `items` 走的是同一条路径，仓库里**没有**也不该有 `TRUNCATE`（此前本节写成"新增表加入 TRUNCATE 顺序"与实现不符，2026-10-26 T2 更正）；`conftest.REQUIRED_TABLES` 只负责"迁移没跑就 skip"，不负责清数据。**唯一约束相关的测试必须真的走到 `IntegrityError`**（不能只测应用层分支），否则唯一性那条结论没被验证。注意这只证明"约束有效"，**不证明并发安全**（D16）。
 
 **测试环境变量**：`APP_ENV=test` 且 `DEV_USER_ENABLED` **默认 false**；需要开发身份的用例用显式 fixture 打开。这一点是 v2 修正的重点 —— 若测试默认开着开发身份，几乎所有"未登录 → 401"的断言都会因为走错分支而变成假通过。
 
@@ -1172,8 +1182,8 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | `errors.py` 异常处理器 | ✅ **需要改**（2026-10-25 已完成） | 原判断"❌ 不改"是**错的**：`AuthenticationRequired` 是 401 的唯一出口，而会话 Cookie 是 `HttpOnly`、前端 JS 删不掉，只能由服务端在 401 上下发 `Set-Cookie: ...; Max-Age=0`。已给 `AppError` 增加可选 `headers`（默认 `None`，现有调用零改动），`_app_error_handler` 透传给 `JSONResponse`；回归测试 `apps/api/tests/test_error_headers.py`（3 例，改动前必红）。响应信封形状不变 |
 | `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试。**`auth_mode` 仍两值**（`development_identity` / `unauthenticated`），**不得**为展示 `session` 而改造它 —— `session` 是单请求事实，属于请求级的 `UserContext.origin`，不是进程配置（§13、§15.1） |
 | 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划。⚠️ `AUTH_HASH_CONCURRENCY` 的字段**当前尚未存在**，按 D11 于 T5 与信号量一起落地（§8.3） | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
-| `sessions` / `auth_identities` | ✅ 新增 | 一次迁移 |
-| 迁移 | ✅ 新增 1 个 revision | 需验证 `upgrade` → `downgrade` → `upgrade` 往返 |
+| `sessions` / `auth_identities` | ✅ 新增（2026-10-26 已迁移） | 一次迁移，revision `af37d9912ee1` |
+| 迁移 | ✅ 新增 1 个 revision | `upgrade` → `downgrade` → `upgrade` 往返已通过，`alembic check` exit 0 |
 
 ---
 
@@ -1220,6 +1230,17 @@ T1 实现 `validate_email_shape()` 时暴露出 §6.4 未写明的 8 处边界�
 | **D10** | 邮箱边界规则（G0–G7） | **全部按现有实现口径冻结**：G0 校验只接受规范化入参；G1 本地部分保留 RFC 5322 atext 风格；G2 拒绝标签首尾 `-`；G3 拒绝空标签；G4 单标签 ≤63；G5 不设最短下限；G6 **暂不加** TLD 长度/字母规则（有意选择）；G7 schema 与纯函数**两处都查** 254 | 规则原文见 **§6.4.1**。T5/T6 必须写成"先 `normalize_email` 再 `validate_email_shape`"，且写库/匹配一律用规范化后的值；G6 的宽松口子属知情接受，将来收紧不影响表结构 |
 | **D11** | `AUTH_HASH_CONCURRENCY` 的落地时点 | **本轮不加配置字段、不加信号量**；默认值 **4** 与真实信号量一起放到 **T5** 落地；实现时必须是 `Settings` 字段（默认 4、范围 1–4、启动期校验）；**不得上调 4**，除非重新实测内存并获得显式授权 | 见 **§8.3** 与 §15 的 T1/T5 两行。T1 只承担"实测并定值"，不承担"接线" |
 | **D12** | Phase 3 的部署验收前提 | **按单实例、单 worker 验收**（`uvicorn --workers 1`）。进程内限流与进程内并发上限的保证范围只到该前提为止 | 见 **§11.1**。T6 的限流测试以单 worker 跑通为准，不得声称"多实例下限流有效"；`AUTH_HASH_CONCURRENCY` 的取值不受此项影响（那是内存约束，§8.3）。若将来要上多 worker，T6 必须改为外部存储限流 |
+
+### 18.6 2026-10-26 第四轮裁决（D13–D16，T2 的四项口径）
+
+T2 落地两张表时出现了四处设计文档没写、但必须当场定的口径。逐条仲裁后写入下表，规则原文见 §6.2 / §6.3 / §15 的 T2 行。
+
+| # | 决策 | 结论 | 影响 / 原文位置 |
+|---|---|---|---|
+| **D13** | `sessions` 是否继承 `TimestampMixin` | **不继承**。表里只有 `issued_at` / `last_seen_at` / `absolute_expires_at` / `revoked_at` 四个时间点，**没有** `created_at` / `updated_at` | 关键理由不是省列：`updated_at` 的 `onupdate` 只在 ORM UPDATE 生效，而续期走原生条件 UPDATE，该列会长期停在签发时刻、误导排障。见 §6.3 第 1 条 |
+| **D14** | `revoked_at` 与 `revoked_reason` 的一致性 | **加 CHECK** `ck_sessions_revocation_fields_consistent`：`(revoked_at IS NULL) = (revoked_reason IS NULL)` | 见 §6.3 第 2 条。只写其一时，`revoked_at IS NULL` 仍成立 → 会话"看起来还活着"却已有撤销原因 |
+| **D15** | 是否限制"每个用户只能有一条 password 身份" | **不加** `UNIQUE (user_id, provider)` 或任何等效约束 | §6.1 的结构意图是一个用户挂多条身份；加了会堵死"换邮箱 / 绑第二个密码"。见 §6.2 末段、§6.3 第 3 条 |
+| **D16** | 并发唯一性的测试强度 | **T2 不要求真实双连接并发测试**。T2 只证明"约束存在且真的会拒绝重复"（单连接 + `SAVEPOINT` 触发真实 `IntegrityError`） | ⚠️ **不得**把单连接测试描述为"已证明并发安全"。真并发需要独立测试库（当前隔离策略是外层事务 + 统一 rollback，开两个连接就会往开发库写数据），留给 T10 或专门的并发方案 |
 
 ---
 
@@ -1269,7 +1290,9 @@ T1 实现 `validate_email_shape()` 时暴露出 §6.4 未写明的 8 处边界�
 | §18 **D11**（`AUTH_HASH_CONCURRENCY` 落地时点） | ✅ **已拍板**（2026-10-26），见 **§8.3** |
 | §18 **D12**（单实例、单 worker 验收前提） | ✅ **已拍板**（2026-10-26），见 **§11.1** |
 | T1（依赖 + 密码哈希 + 邮箱工具） | ✅ **已完成并已提交**：`argon2-cffi 25.1.0`、`app/core/security.py`、`tests/test_security.py`、`tests/test_email.py`；实测数据见 §8.2，邮箱规则口径见 §6.4.1 |
+| §18 **D13–D16**（T2 的四项口径） | ✅ **已拍板**（2026-10-26）：不继承 `TimestampMixin` / 加撤销字段一致性 CHECK / 不加 `UNIQUE(user_id, provider)` / 不要求真并发测试。见 **§18.6** |
+| T2（身份与会话模型 + 迁移） | ✅ **已完成并已迁移**：`af37d9912ee1`（`down_revision=6efff137cb6c`）。两张表已建在开发库，`upgrade → downgrade -1 → upgrade` 往返通过，`alembic check` exit 0。**不包含任何业务逻辑** —— 会话签发/校验/撤销属 **T3，尚未开始** |
 
-**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **180 项**：127 + 53）并**单独提交**，不推送。T1 已全部提交完毕：密码哈希先成一笔提交，邮箱工具（`security.py` 邮箱段 + `tests/test_email.py`）与本文档的 D10/D11/D12 修订合成另一笔提交。因此 T2 的迁移仍会是独立的一笔 —— "规则变更"与"表结构变更"可以分开审。T2 可以开工。
+**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **214 项**）并**单独提交**，不推送。T2 的实现（模型 + 迁移 + 34 项新测试）是一笔独立提交，与 T1 的规则变更分开审。**T3 可以开工**，开工前先读 §15.1 的 A 方案失效条件 —— 那是 T3 唯一的强制验收项。
 
-**不再有阻塞开工的事项**：原先两项（是否开写 T1、T1 邮箱部分未提交）均已解决；部署前提已由 **D12** 定为单实例、单 worker。
+**不再有阻塞开工的事项**：D13–D16 已闭环；`AUTH_HASH_CONCURRENCY` 的配置与信号量按 D11 仍留在 T5。

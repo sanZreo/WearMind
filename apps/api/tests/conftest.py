@@ -91,13 +91,19 @@ def database_url() -> str:
     return url
 
 
+#: 迁移必须建出的表。缺少任何一张就 skip，而不是让测试以 `UndefinedTable` 报错 ——
+#: 后者会伪装成"代码有 bug"，把"迁移没跑"这个真实原因埋掉。
+#: Phase 3 / T2 起包含两张认证表。
+REQUIRED_TABLES = {"users", "items", "auth_identities", "sessions"}
+
+
 @pytest.fixture(scope="session")
 def db_engine(database_url: str) -> Engine:
     engine = create_engine(database_url, poolclass=NullPool)
 
     # 迁移未执行时表不存在 —— 明确 skip，而不是让测试以"表不存在"的错误红掉
     tables = set(inspect(engine).get_table_names())
-    missing = {"users", "items"} - tables
+    missing = REQUIRED_TABLES - tables
     if missing:
         engine.dispose()
         pytest.skip(f"数据库缺少表 {sorted(missing)}，请先执行 `alembic upgrade head`")

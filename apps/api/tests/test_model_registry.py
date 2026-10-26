@@ -3,14 +3,20 @@
 这类测试不碰数据库，但它守住一个**静默失效**风险：
 新增模型文件却忘记在 `app/models/__init__.py` 里 import 时，
 Alembic 自动生成会悄无声息地漏掉这张表 —— 没有报错，只是迁移里没有。
+
+Phase 3 / T2 起还包括两张认证表的**约束契约**：约束名必须与设计文档
+（`docs/design/phase3-auth-design.md` §6.2 / §6.3）逐字一致，因为
+`downgrade()` 与将来的 `ALTER` 都要靠这个名字引用约束，名字漂移会让回滚失败。
 """
 
 from __future__ import annotations
 
 import app.models  # noqa: F401  —— 导入即注册
+import pytest
 from app.db.base import Base
+from sqlalchemy.dialects import postgresql
 
-EXPECTED_TABLES = {"users", "items"}
+EXPECTED_TABLES = {"users", "items", "auth_identities", "sessions"}
 
 
 def test_all_expected_tables_are_registered():
@@ -45,3 +51,189 @@ def test_items_composite_unique_exists():
         for constraint in table.constraints
         if constraint.__class__.__name__ == "UniqueConstraint"
     )
+
+
+# ---------------------------------------------------------------------------
+# auth_identities（§6.2）
+# ---------------------------------------------------------------------------
+
+
+def _unique_column_sets(table) -> set[frozenset[str]]:
+    return {
+        frozenset(c.name for c in constraint.columns)
+        for constraint in table.constraints
+        if constraint.__class__.__name__ == "UniqueConstraint"
+    }
+
+
+def _check_sqltext(table, name: str) -> str:
+    for constraint in table.constraints:
+        if constraint.__class__.__name__ == "CheckConstraint" and constraint.name == name:
+            return str(constraint.sqltext)
+    pytest.fail(f"{table.name} 缺少 CHECK 约束 {name}")
+
+
+def test_auth_identities_columns_and_nullability():
+    table = Base.metadata.tables["auth_identities"]
+
+    assert {c.name for c in table.columns} == {
+        "id",
+        "user_id",
+        "provider",
+        "subject",
+        "secret_hash",
+        "email_verified",
+        "created_at",
+        "updated_at",
+    }
+    assert table.c.user_id.nullable is False
+    assert table.c.provider.nullable is False
+    assert table.c.subject.nullable is False
+    # 只有 password 有哈希，其它 provider 必须能留空
+    assert table.c.secret_hash.nullable is True
+    assert table.c.email_verified.nullable is False
+
+
+def test_auth_identities_subject_is_long_enough_for_max_email():
+    """邮箱上限 254（§6.4.1 G7），列宽必须容得下，否则超长合法邮箱会插入失败。"""
+    assert Base.metadata.tables["auth_identities"].c.subject.type.length >= 254
+
+
+def test_auth_identities_foreign_key_is_cascade():
+    col = Base.metadata.tables["auth_identities"].c.user_id
+    (fk,) = col.foreign_keys
+    assert fk.target_fullname == "users.id"
+    assert fk.ondelete == "CASCADE"
+    assert fk.constraint.name == "fk_auth_identities_user_id_users"
+
+
+def test_auth_identities_provider_subject_is_unique():
+    table = Base.metadata.tables["auth_identities"]
+    assert frozenset({"provider", "subject"}) in _unique_column_sets(table)
+    names = {c.name for c in table.constraints if c.__class__.__name__ == "UniqueConstraint"}
+    assert names == {"uq_auth_identities_provider_subject"}
+
+
+def test_auth_identities_has_no_user_provider_unique():
+    """Q3 裁决（2026-10-26）：不限制"每个用户只能有一条 password 身份"。
+
+    加了 `UNIQUE(user_id, provider)` 会堵死将来"换邮箱 / 绑第二个密码"的路径，
+    而设计文档 §6.1 的结构意图恰恰是"一个用户挂多条身份"。
+    """
+    table = Base.metadata.tables["auth_identities"]
+    assert frozenset({"user_id", "provider"}) not in _unique_column_sets(table)
+
+
+def test_auth_identities_check_constraints():
+    table = Base.metadata.tables["auth_identities"]
+
+    provider_sql = _check_sqltext(table, "ck_auth_identities_provider_valid")
+    assert "'password'" in provider_sql
+    assert "'github'" in provider_sql
+    assert "'google'" in provider_sql
+
+    secret_sql = _check_sqltext(table, "ck_auth_identities_secret_required")
+    assert "secret_hash IS NOT NULL" in secret_sql
+    assert "password" in secret_sql
+
+
+def test_auth_identities_user_id_index():
+    table = Base.metadata.tables["auth_identities"]
+    index = next(ix for ix in table.indexes if ix.name == "ix_auth_identities_user_id")
+    assert [c.name for c in index.columns] == ["user_id"]
+    assert index.unique is False
+
+
+# ---------------------------------------------------------------------------
+# sessions（§6.3）
+# ---------------------------------------------------------------------------
+
+
+def _check_names(table) -> set[str]:
+    return {c.name for c in table.constraints if c.__class__.__name__ == "CheckConstraint"}
+
+
+def test_sessions_columns_match_design():
+    table = Base.metadata.tables["sessions"]
+
+    assert {c.name for c in table.columns} == {
+        "id",
+        "user_id",
+        "token_hash",
+        "issued_at",
+        "last_seen_at",
+        "absolute_expires_at",
+        "revoked_at",
+        "revoked_reason",
+        "user_agent",
+    }
+
+
+def test_sessions_does_not_inherit_timestamp_mixin():
+    """Q1 裁决（2026-10-26）：**不**继承 `TimestampMixin`。
+
+    理由不是"少两列更简洁"，而是 `updated_at` 会骗人：它的 `onupdate` 只在
+    ORM UPDATE 生效，而滑动续期走原生条件 UPDATE（`session_renewal.py`），
+    于是 `updated_at` 会长期停在签发时刻，`last_seen_at` 却每天在前进。
+    排障时看到"最后更新在三十天前"会得出完全错误的结论。
+    """
+    columns = Base.metadata.tables["sessions"].c
+    assert "created_at" not in columns
+    assert "updated_at" not in columns
+
+
+def test_sessions_token_hash_is_bytea_and_unique():
+    table = Base.metadata.tables["sessions"]
+    col = table.c.token_hash
+
+    assert isinstance(col.type, postgresql.BYTEA), "必须是 32 字节二进制列，不能退化成文本"
+    assert col.nullable is False
+    assert frozenset({"token_hash"}) in _unique_column_sets(table)
+    names = {c.name for c in table.constraints if c.__class__.__name__ == "UniqueConstraint"}
+    assert names == {"uq_sessions_token_hash"}
+
+
+def test_sessions_foreign_key_is_cascade():
+    col = Base.metadata.tables["sessions"].c.user_id
+    (fk,) = col.foreign_keys
+    assert fk.target_fullname == "users.id"
+    assert fk.ondelete == "CASCADE"
+    assert fk.constraint.name == "fk_sessions_user_id_users"
+
+
+def test_sessions_check_constraint_names_and_semantics():
+    table = Base.metadata.tables["sessions"]
+
+    assert _check_names(table) == {
+        "ck_sessions_revoked_reason_valid",
+        "ck_sessions_revocation_fields_consistent",
+    }
+
+    reason_sql = _check_sqltext(table, "ck_sessions_revoked_reason_valid")
+    for value in (
+        "logout",
+        "password_change",
+        "admin",
+        "superseded",
+        "idle_expired",
+        "absolute_expired",
+    ):
+        assert f"'{value}'" in reason_sql
+
+    consistent_sql = _check_sqltext(table, "ck_sessions_revocation_fields_consistent")
+    assert "revoked_at IS NULL" in consistent_sql
+    assert "revoked_reason IS NULL" in consistent_sql
+
+
+def test_sessions_user_id_revoked_at_index():
+    table = Base.metadata.tables["sessions"]
+    index = next(ix for ix in table.indexes if ix.name == "ix_sessions_user_id_revoked_at")
+    assert [c.name for c in index.columns] == ["user_id", "revoked_at"]
+
+
+def test_sessions_has_no_secret_columns():
+    """§6.3 末尾：CSRF 令牌不建列；§6.3 明确不存 IP。"""
+    names = {c.name for c in Base.metadata.tables["sessions"].columns}
+    assert "csrf_token" not in names
+    assert "ip" not in names
+    assert "last_used_ip" not in names
