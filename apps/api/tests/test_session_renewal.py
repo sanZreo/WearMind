@@ -14,12 +14,20 @@
 永不提交的外层事务上，`commit()` 退化成 SAVEPOINT 释放，两种错误都无法区分），
 而是自建一条**独立连接**，让 `commit()` 是货真价实的提交。
 
-## 关于 `sessions` 表
+## 关于 `sessions` 表（T3 更新）
 
-Phase 3 的数据模型还没建迁移（本轮明确禁止建迁移），所以测试用**当前连接的临时表**
-承载它：临时表只存在于本连接（`pg_temp`），不影响 schema、不影响其它会话、
-连接关闭即消失。临时表在 `search_path` 中优先于 `public`，因此被测代码里未限定
-schema 的 `UPDATE sessions` 会自然命中它 —— **不需要为测试修改生产 SQL**。
+上一轮（T2 之前）这里手工建了一张 **2 列**的临时表承载会话，注释写的是"数据模型还没
+建迁移"。T2 已建表，`pg_temp.sessions` 却会因为 `search_path` 优先而继续**遮蔽**真实表 ——
+于是列名写错、类型不对、NOT NULL 没满足都不会红，测试照样绿。这正是临时表最坏的用法。
+
+现在改成 `LIKE public.sessions INCLUDING ALL`：列名、类型、NOT NULL、CHECK、唯一约束
+从真实表**照抄**，临时表与真实 schema 在结构上不可能脱节，同时仍保留临时表的关键好处
+（只存在于本连接、连接关闭即消失、不向开发库写任何数据）。
+
+但它**仍然不是**"覆盖真实表"：真实表上那条 `UPDATE` 的端到端验证在
+`tests/test_session_service.py::test_renew_last_seen_works_against_the_real_table`。
+两者分工明确 —— 这里测**事务边界**（必须是真提交，故不能挂在永不提交的外层事务上），
+那里测**真实 schema**。
 """
 
 from __future__ import annotations
@@ -36,12 +44,9 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 _DDL = (
-    (
-        "CREATE TEMPORARY TABLE sessions ("
-        "  id BIGINT PRIMARY KEY,"
-        "  last_seen_at TIMESTAMPTZ NOT NULL"
-        ")"
-    ),
+    # 不再手写列：`LIKE ... INCLUDING ALL` 把真实 sessions 的列、类型、NOT NULL、
+    # CHECK、唯一约束全部照抄过来，临时表因此不可能与真实 schema 脱节。
+    "CREATE TEMPORARY TABLE sessions (LIKE public.sessions INCLUDING ALL)",
     "CREATE TEMPORARY TABLE probe_writes (note TEXT NOT NULL)",
 )
 
@@ -76,12 +81,22 @@ def harness(db_engine: Engine) -> _Harness:
 
 
 def _seed(h: _Harness, session_id: int, minutes_ago: int) -> None:
+    """插一条会话。真实表有 6 个 NOT NULL 列（`token_hash` 还带 UNIQUE），必须全给。"""
     h.session.execute(
         text(
-            "INSERT INTO sessions (id, last_seen_at)"
-            " VALUES (:sid, now() - (:m * interval '1 minute'))"
+            "INSERT INTO sessions"
+            "  (id, user_id, token_hash, issued_at, last_seen_at, absolute_expires_at)"
+            " VALUES (:sid, 1, :hash,"
+            "         now() - (:m * interval '1 minute'),"
+            "         now() - (:m * interval '1 minute'),"
+            "         now() + interval '30 days')"
         ),
-        {"sid": session_id, "m": minutes_ago},
+        {
+            "sid": session_id,
+            "m": minutes_ago,
+            # 用 id 派生一个互不相同的 32 字节摘要，满足 UNIQUE 且不掺随机性
+            "hash": session_id.to_bytes(32, "big"),
+        },
     )
     h.session.commit()
 

@@ -303,6 +303,12 @@ GET /auth/csrf                  （需有效会话）
 
 **为什么 `token_hash` 用 `BYTEA` 而非 `VARCHAR`**：`SHA-256` 天然是 32 字节二进制，`BYTEA` 定长、比较更快、也不会出现大小写/编码不一致。用 `hex` 字符串存也可行，但等于把体积翻倍且引入编码歧义。
 
+> **`revoked_reason` 的六个取值是封闭集合**（Medium-1 收口，2026-10-26）：`logout` / `password_change` / `admin` / `superseded` / `idle_expired` / `absolute_expired`，与 `apps/api/app/models/auth_session.py::REVOKED_REASONS` 及迁移 `af37d9912ee1` 的 `ck_sessions_revoked_reason_valid` **逐字一致**，任何一处新增取值都必须三处同步。
+>
+> 后两个值不是"顺手多写的"：排障时第一个要回答的问题是"人是怎么掉线的"，而主动侧已有三个互斥答案 —— `logout` 自己点了退出、`password_change` 改密后被其它设备挤掉、`admin` 被管理员踢掉。**自然过期同样要分两种**：`idle_expired`（7 天没来，用户可以靠"多来几次"避免）与 `absolute_expired`（30 天硬上限，来得多勤都快不过它）。合成一个 `expired` 会让"我是不是太久没登录"与"我是不是必须重新登录了"这两个完全不同的问题共用一条日志，而区分它们只需要多一个枚举值。
+>
+> 写入分工：三个主动值由业务流程指定；两个过期值应在"读到存在但已过期的行"时由收尾逻辑写入 —— 该收尾的落点**尚未裁决**，见 §18.7 的 **D20**（与 §15.1 的 A 方案冲突）。
+
 > **v2 说明：CSRF 令牌不建列。** 令牌由 `HMAC-SHA256(key = token_hash, msg = "wm-csrf-v1" || nonce || ts)` 现场生成与校验（§9.3），因此不需要存储、不需要轮换表，会话一撤销令牌自动失效。这是把"CSRF 状态"折叠进"会话状态"的直接收益。
 
 ### 6.4 邮箱：规范化、格式校验与并发唯一性
@@ -1065,7 +1071,7 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 |---|---|---|---|
 | T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并**定下** `AUTH_HASH_CONCURRENCY`（§8.1，实测见 §8.2）；`normalize_email()` / `validate_email_shape()`（规则口径见 §6.4.1）。**配置字段与并发信号量不在 T1，移到 T5**（§8.3，决策 D11） | — |
 | T2 | 数据模型 | **2026-10-26 已完成**（revision `af37d9912ee1`，`down_revision=6efff137cb6c`）：`apps/api/app/models/auth_identity.py`（`AuthIdentity`）、`apps/api/app/models/auth_session.py`（`Session`，表 `sessions`）+ 一次迁移建两表（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`、`ck_sessions_revocation_fields_consistent`；含 `upgrade`/`downgrade`）；`upgrade → downgrade -1 → upgrade` 往返与 `alembic check` 均通过；新增 34 项测试（模型契约 14 + 数据库行为 20）。**未做真实双连接并发测试**（D16） | T1 |
-| T3 | 会话服务 | `app/services/session_service.py`：`issue` / `resolve`（四判据写在 SQL 里）/ `revoke` / `revoke_others` / `renew`（**条件 UPDATE 返回 rowcount**）/ `purge_expired`；令牌生成与 `SHA-256`。**续期的事务边界已单独落地**在 `app/services/session_renewal.py::renew_last_seen`（S1 裁决 A，见 §15.1），T3 的 `renew` 必须复用它、**不得另写一份 commit 逻辑** | T2 |
+| T3 | 会话服务 | **2026-10-26 已完成**：`apps/api/app/services/session_service.py` 的 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` + `tests/test_session_service.py`（58 项）+ 改造后的 `tests/test_session_renewal.py`（6 项，合计 64）。令牌 `secrets.token_bytes(32)` → base64url 43 字符；摘要 `SHA-256(传输形态的字符串)`；四判据与时间比较**全部在 SQL 里**、用数据库 `now()`；五个函数**都不 commit**（D17）。⚠️ **`renew` 包装函数本轮未写**（本轮范围明确排除续期接线）：`renew_last_seen` 已在 `app/services/session_renewal.py` 落地且全绿，由 **T7** 直接调用，不再包一层，勾选状态见 §15.1 | T2 |
 | T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
 | T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化；**`Settings.auth_hash_concurrency`（默认 4，范围 1–4，启动期校验）+ 密码哈希并发信号量**（§8.3，决策 D11：两者必须同时落地，不得只加配置不接线） | T4 |
 | T6 | 限流 | `RateLimiter` 协议 + `MemoryRateLimiter`（滑动窗口 + 退避，**时钟注入**）+ `Depends` 注入 + key 构造集中 | T4 |
@@ -1093,11 +1099,14 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 
 **T3 必须逐项勾选的验收清单**（少一项就说明 A 的前提已被破坏）：
 
-- [ ] `session_service.renew` 直接调用 `renew_last_seen`，**没有**第二处 `session.commit()`。
-- [ ] 解析阶段（`resolve` + `renew`，即 T7 的 `resolve_user_context` 全路径）**除续期外没有任何 INSERT/UPDATE/DELETE**；出现第二个写入 → 改用 B。
-- [ ] 冒烟断言：解析阶段结束后 `session.dirty` / `session.new` 为空（用 spy 或 `session.get_transaction()` 检查），确保没有"顺手"挂上去的变更。
-- [ ] `renew_last_seen` 的 5 个用例（`apps/api/tests/test_session_renewal.py`）在 T3 之后仍全绿；**若改成 B，这 5 个用例必须重写，不允许直接删**。
-- [ ] 提交失败时异常向上抛，调用方**不得**吞掉后继续发 `Set-Cookie`（§7.2 的"真空洞"）。
+- [x] 解析阶段（`resolve`）**除续期外没有任何 INSERT/UPDATE/DELETE** —— T3 的 `resolve` 是**纯读**，一个字节都不写。`tests/test_session_service.py::test_resolve_does_not_write_anything` 用三层断言钉死：`last_seen_at` 不变、ORM 的 `new` / `dirty` 为空、`xmin` 系统列不变（任何 UPDATE 都会改它，比逐字段比对更难糊弄）。
+- [x] 冒烟断言：解析结束后 `session.dirty` / `session.new` 为空 —— 同上用例。
+- [x] `renew_last_seen` 的 **6** 个用例在 T3 之后**仍全绿**；且它们承载会话的临时表已从手写的 **2 列** 改为 `LIKE public.sessions INCLUDING ALL`（列名/类型/NOT NULL/CHECK/唯一约束全部照抄真实表），"临时表与真实 schema 脱节"在结构上不再可能。真实表那半边另由 `test_renew_last_seen_works_against_the_real_table` 覆盖。
+- [ ] `session_service.renew` 直接调用 `renew_last_seen`，**没有**第二处 `session.commit()` —— **未成立，但不是缺陷**：T3 范围明确排除续期接线，`session_service` 里既没有 `renew` 也没有任何 `commit()`（D17）。该项由 **T7** 在 `resolve_user_context` 里勾选。
+- [x] 提交失败时异常向上抛，调用方不得吞掉后继续发 `Set-Cookie` —— 会话服务全域无 `commit()`，这条纪律因此完全落在 `renew_last_seen` + T7 的调用点上，服务层不会出现第二个提交者。
+
+> 本轮**新增**一条 T7 必须继承的约束：`session_service` 的五个函数都只执行、不提交。注册/登录/改密会往同一个事务里写更多东西（`users`、`auth_identities`、`secret_hash`），
+> 服务层一旦自己提交，就把调用方的半成品一起交出去了 —— 那正是 §15.1 警告的"连坐"。见 §18.7 **D17**。
 
 **为什么不做 B（备查）**：B 每个请求额外占一条池连接（现状 `pool_size=5 + max_overflow=5 = 10`，单请求变 2 条，并发 6 就撞上限）；且 `conftest` 把 `DATABASE_URL` 置空，B 在测试里会直接 `RuntimeError`；独立连接是真提交，会让测试的事务回滚隔离失效。
 
@@ -1218,7 +1227,7 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 
 | # | 决策 | 结论 | 对实现的影响 |
 |---|---|---|---|
-| **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + 5 个用例；T3 必须复用，失效条件与逐项验收清单见 **§15.1** |
+| **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + **6** 个用例；T3 必须复用，失效条件与逐项验收清单见 **§15.1** |
 | **D9** | `auth_mode` 是否三值 | **不拆成三值**：进程级 `auth_mode` 保持两值，请求级来源用 `UserContext.origin`（已有 `authenticated`），审计日志输出 `identity_source` | `config.py` / `health.py` **都不用改**；只影响 T7 构造 `UserContext` 与 T9 的日志字段（§13、§17） |
 
 ### 18.5 2026-10-26 第三轮裁决（D10、D11、D12）
@@ -1241,6 +1250,20 @@ T2 落地两张表时出现了四处设计文档没写、但必须当场定的�
 | **D14** | `revoked_at` 与 `revoked_reason` 的一致性 | **加 CHECK** `ck_sessions_revocation_fields_consistent`：`(revoked_at IS NULL) = (revoked_reason IS NULL)` | 见 §6.3 第 2 条。只写其一时，`revoked_at IS NULL` 仍成立 → 会话"看起来还活着"却已有撤销原因 |
 | **D15** | 是否限制"每个用户只能有一条 password 身份" | **不加** `UNIQUE (user_id, provider)` 或任何等效约束 | §6.1 的结构意图是一个用户挂多条身份；加了会堵死"换邮箱 / 绑第二个密码"。见 §6.2 末段、§6.3 第 3 条 |
 | **D16** | 并发唯一性的测试强度 | **T2 不要求真实双连接并发测试**。T2 只证明"约束存在且真的会拒绝重复"（单连接 + `SAVEPOINT` 触发真实 `IntegrityError`） | ⚠️ **不得**把单连接测试描述为"已证明并发安全"。真并发需要独立测试库（当前隔离策略是外层事务 + 统一 rollback，开两个连接就会往开发库写数据），留给 T10 或专门的并发方案 |
+
+---
+
+### 18.7 2026-10-26 第五轮裁决（D17–D20，T3 的四项口径）
+
+T3 落地会话服务时遇到四处文档没写死、或文档自相矛盾的地方。前三项已当场定下，
+**第四项是真正的冲突，未裁决**。
+
+| # | 决策 | 结论 | 影响 / 原文位置 |
+|---|---|---|---|
+| **D17** | 会话服务是否拥有事务边界 | **不拥有**：`issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` **五个函数都不 `commit()`** | 与 `ItemRepository`（写方法内部 commit）**刻意相反**：会话写入永远与别的东西同属一个工作单元（注册要同时建 `users` + `auth_identities` + `sessions`；改密要同时写 `secret_hash` 并撤销其它会话）。服务层自己提交会把调用方尚未写完的半成品一起交出去 —— 正是 §15.1 那个"连坐"。反过来"忘了 commit"不会静默：解析侧查不到刚签发的会话，登录测试立刻红 |
+| **D18** | `user_agent` 的截断语义（§6.3 只写了"截断存储"） | **按字符截断到 255**、去首尾空白、空串归一为 `NULL`、**超长不拒绝** | 列是 `VARCHAR(255)`，PostgreSQL 按字符计长：按字节截会让中文 UA 在 85 个字符左右就被砍掉，白扔一半空间。截断而非拒绝，是因为 UA 完全由客户端控制 —— 为它返回 400 等于让任何人用一个超长 UA 把别人挡在门外 |
+| **D19** | `purge_expired` 的保留期 **N**（§7.4 只写了"超绝对期 N 天后"） | **N 仍未定 → 不设默认值**，实现为必填参数 `retention_days` | 给默认值就等于在一行常量里替产品定策略，而且以后没人会回来核对它。删除判据只有一条 `absolute_expires_at <= now() - N 天`：绝对到期是不可挽回的硬上限，越过它的行**不可能**再通过 §7.1 的四判据，因此这条 DELETE 删不掉活会话。空闲过期与"已撤销但未到绝对期"都**不**构成删除理由 |
+| **D20** | §7.2「读到存在但已过期的行时，best-effort 写 `revoked_at` + `revoked_reason`」与 §15.1 A 方案的冲突 | ⚠️ **未裁决**。T3 的取法：`resolve` **纯读**，一个字都不写 | 两者不能同时成立 —— 在 `resolve` 里写 `revoked_at`，`renew_last_seen` 的 `commit()` 会把这一行一起提交，A 方案的边界当场失效。A 方案是后拍板且更严的一条（它决定 `commit()` 放在哪里），所以 T3 按 A 走。**T7 接线前必须二选一**：① 把过期收尾移出解析阶段（交给 `purge_expired` 或一个独立的收尾步骤）；② 整体改用 B（独立短事务）。过期原因 `idle_expired` / `absolute_expired` 的写入路径依赖这个决定（§6.3 末段） |
 
 ---
 
@@ -1291,8 +1314,11 @@ T2 落地两张表时出现了四处设计文档没写、但必须当场定的�
 | §18 **D12**（单实例、单 worker 验收前提） | ✅ **已拍板**（2026-10-26），见 **§11.1** |
 | T1（依赖 + 密码哈希 + 邮箱工具） | ✅ **已完成并已提交**：`argon2-cffi 25.1.0`、`app/core/security.py`、`tests/test_security.py`、`tests/test_email.py`；实测数据见 §8.2，邮箱规则口径见 §6.4.1 |
 | §18 **D13–D16**（T2 的四项口径） | ✅ **已拍板**（2026-10-26）：不继承 `TimestampMixin` / 加撤销字段一致性 CHECK / 不加 `UNIQUE(user_id, provider)` / 不要求真并发测试。见 **§18.6** |
-| T2（身份与会话模型 + 迁移） | ✅ **已完成并已迁移**：`af37d9912ee1`（`down_revision=6efff137cb6c`）。两张表已建在开发库，`upgrade → downgrade -1 → upgrade` 往返通过，`alembic check` exit 0。**不包含任何业务逻辑** —— 会话签发/校验/撤销属 **T3，尚未开始** |
+| T2（身份与会话模型 + 迁移） | ✅ **已完成并已迁移**：`af37d9912ee1`（`down_revision=6efff137cb6c`）。两张表已建在开发库，`upgrade → downgrade -1 → upgrade` 往返通过，`alembic check` exit 0。**不包含任何业务逻辑** |
+| §18 **D17–D19**（T3 的三项口径） | ✅ **已定**（2026-10-26）：会话服务不拥有事务边界 / `user_agent` 按字符截断到 255 / `purge_expired` 的保留期必填无默认值。见 **§18.7** |
+| §18 **D20**（§7.2 过期收尾 vs §15.1 A 方案） | ⚠️ **未裁决，但不阻塞 T3**：T3 的 `resolve` 取"纯读"，与更严的 A 方案一致。**T7 接线前必须二选一**，见 **§18.7** |
+| T3（会话服务） | ✅ **已完成**：`app/services/session_service.py`（`issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired`）+ `tests/test_session_service.py`。令牌 43 字符 base64url、库里只存 32 字节 `SHA-256`、四判据在 SQL 里、`resolve` 纯读不续期。⚠️ **`renew` 包装函数按本轮范围未写**，由 T7 直接调用 `renew_last_seen`（§15.1 勾选状态已更新） |
 
-**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **214 项**）并**单独提交**，不推送。T2 的实现（模型 + 迁移 + 34 项新测试）是一笔独立提交，与 T1 的规则变更分开审。**T3 可以开工**，开工前先读 §15.1 的 A 方案失效条件 —— 那是 T3 唯一的强制验收项。
+**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **272 项** = 214 + 58）并**单独提交**，不推送。T3 的实现是一笔独立提交。**T4 可以开工**，但 T7 接线前必须先裁决 **D20** —— 那是唯一一处"文档两节互相矛盾"的地方。
 
-**不再有阻塞开工的事项**：D13–D16 已闭环；`AUTH_HASH_CONCURRENCY` 的配置与信号量按 D11 仍留在 T5。
+**仍阻塞 T7、但不阻塞 T4 的事项**：**D20**。它决定"过期的会话由谁写成 `revoked_at`"，以及 T7 的 `resolve_user_context` 里能不能有第二个写入。

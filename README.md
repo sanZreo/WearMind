@@ -132,6 +132,32 @@ uv run alembic check            # 校验模型与数据库是否一致（不产�
 
 连接串只来自 `Settings`（环境变量 / `apps/api/.env`），`alembic.ini` 中**不含任何 URL**。
 
+#### 前置条件：`alembic` 不会自己去读 `apps/api/.env`
+
+`migrations/env.py` 通过 `Settings` 取 `DATABASE_URL`，而 `Settings` 的 `env_file` 是
+**相对路径** `.env` —— 只认**当前工作目录**下那一份。因此：
+
+```bash
+# ✗ 从仓库根执行：读的是 <仓库根>/.env（不存在），必然报错
+#   RuntimeError: DATABASE_URL 未配置，无法执行迁移
+python -m alembic -c apps/api/alembic.ini current
+```
+
+两种正确做法，任选其一：
+
+```bash
+# ① 先进入 apps/api（推荐，README 里所有命令都按这个写法）
+cd apps/api && uv run alembic current
+
+# ② 从任意目录执行，但显式提供环境变量（占位符，值来自你自己的密码管理器）
+export DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:<port>/<db>'
+python -m alembic -c apps/api/alembic.ini current
+# PowerShell 用：$env:DATABASE_URL = 'postgresql+psycopg://<user>:<password>@<host>:<port>/<db>'
+```
+
+> 不要为了省这一步去改 `migrations/env.py` 的配置加载行为：那样"配置从哪来"会有两个答案，
+> 而 CI、容器与本地开发三者的工作目录各不相同，最后一定会有一处行为对不上。
+
 新增模型后必须在 `app/models/__init__.py` 中 import —— 否则自动生成的迁移会静默漏表；
 `tests/test_model_registry.py` 会拦住这类遗忘。
 
