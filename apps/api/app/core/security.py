@@ -1,11 +1,16 @@
-"""密码哈希与密码策略（T1）。
+"""密码哈希、密码策略与邮箱工具（T1）。
 
-设计依据：`docs/design/phase3-auth-design.md` §8 与 §8.1。
+设计依据：`docs/design/phase3-auth-design.md` §8 / §8.1（密码）与 §6.4（邮箱）。
 
 本模块刻意**不依赖数据库、不依赖请求上下文**，因此可以纯函数式单测，
 也便于 T5/T6 在请求层直接复用。
 
-四条不可动摇的纪律：
+邮箱部分同样是纯函数，且**严格按 §6.4 只做"该做的"**：
+`normalize_email` 只规范化（`strip().lower()`），`validate_email_shape`
+只做形状校验。两者都不碰数据库——唯一性由 `uq_auth_identities_provider_subject`
+裁决（§6.4 第 4 行），在这里做"查一下有没有重复"是 TOCTOU 漏洞。
+
+密码部分的四条不可动摇的纪律：
 
 1. **明文只作为参数出现。** 不进日志、不进异常消息、不进 `details`、不回显。
    `PasswordPolicyError` 的 `details` 只放机器可读的原因码与静态策略常量。
@@ -25,6 +30,7 @@
 
 from __future__ import annotations
 
+import string
 from typing import Any, Final
 
 from argon2 import PasswordHasher
@@ -156,3 +162,114 @@ def dummy_verify() -> None:
         # 真出现只可能是参数被改动却没重新生成常量；不把异常抛给登录路径，
         # 由 test_dummy_verify_costs_the_same_order_of_magnitude_as_real_verify 拦住退化。
         return
+
+
+# --- 邮箱工具（§6.4）--------------------------------------------------------
+MAX_EMAIL_LENGTH: Final = 254  # §6.4 第 3 行：总长上限
+MAX_EMAIL_LOCAL_LENGTH: Final = 64  # §6.4 第 3 行：本地部分 1–64
+MAX_EMAIL_LABEL_LENGTH: Final = 63  # DNS 单标签上限；§6.4.1 G4（D10 裁决）
+
+# 规范化之后全串已是小写，所以这里只需要小写字母。
+# 本地部分取 RFC 5322 的 atext 集合（含 `+` 别名、`_`、`%` 等常规字符）再加 `.`；
+# 域名部分按 §6.4 限定为 `[a-z0-9.-]`，一个字符都不多给。
+_LOCAL_ALLOWED: Final = frozenset(string.ascii_lowercase + string.digits + "!#$%&'*+-/=?^_`{|}~.")
+_DOMAIN_ALLOWED: Final = frozenset(string.ascii_lowercase + string.digits + ".-")
+
+
+class EmailFormatError(AppError):
+    """邮箱形状不合规。422 / `validation_error`，与 `PasswordPolicyError` 同形（§10 表）。
+
+    `details` 只放机器可读的原因码与静态边界常量，**永不回显用户输入的邮箱**（§10.2）。
+    """
+
+    status_code = 422
+    code = "validation_error"
+    message = "邮箱格式不正确"
+
+    def __init__(self, reason: str, **details: Any) -> None:
+        super().__init__(details={"reason": reason, **details})
+
+
+def normalize_email(raw: str) -> str:
+    """把原始输入规范化为可写入 `auth_identities.subject` 的形态。
+
+    实现就是 §6.4 第 2 行写死的那一条：`raw.strip().lower()`。
+    **不校验、不拒绝、不修正任何内容**——`"  A@X.COM "` 在这里变成 `"a@x.com"`，
+    而 `"a b@x.com"` 原样保留内部空格，留给 `validate_email_shape` 去拒绝。
+
+    为什么必须单独成一个函数而不是散落三处：分散实现必然出现 `A@x.com` 与 `a@x.com`
+    两个账号，而唯一约束 `(provider, subject)` 拦不住它们（§6.4 第 2 行、§18.3 第 2 条）。
+
+    已知边界：`lower()` 只处理 ASCII 大小写，非 ASCII 域名的唯一性不可靠。
+    Phase 3 直接不支持国际邮箱（§6.4 末尾），由 `validate_email_shape` 拒绝，不是本函数的事。
+    """
+    return raw.strip().lower()
+
+
+def validate_email_shape(email: str) -> None:
+    """校验邮箱形状；不合规抛 `EmailFormatError`，合规返回 `None`。
+
+    **前置条件：入参必须是 `normalize_email()` 的输出。** 本函数不规范化——
+    若它自己 `strip().lower()`，调用方就可能"校验通过后把原始串写进库"，
+    那正是 `A@x.com` / `a@x.com` 双账号的成因。为此入参未经规范化时
+    直接抛 `not_normalized`，让这类误用**立刻暴露**而不是静默吞掉。
+
+    规则逐条对应 §6.4 第 3 行：单个 `@`；本地部分 1–64 且不以点开头/结尾、无连续点；
+    域名含 `.`、仅 `[a-z0-9.-]`、无前后点；总长 ≤254。**不追求 RFC 5322 全集**——
+    严格正则既不可读，也仍然会拒绝合法地址，收益为负。
+
+    故意**不做**的事（避免与 §6.4 第 4 行打架）：不查库、不判断邮箱是否已注册。
+    """
+    if email == "":
+        raise EmailFormatError("blank")
+
+    # 契约检查：不规范化，只拒绝"看起来没规范化过"的输入
+    if normalize_email(email) != email:
+        raise EmailFormatError("not_normalized")
+
+    if len(email) > MAX_EMAIL_LENGTH:
+        raise EmailFormatError("too_long", max_length=MAX_EMAIL_LENGTH)
+
+    parts = email.split("@")
+    if len(parts) == 1:
+        raise EmailFormatError("missing_at")
+    if len(parts) > 2:
+        raise EmailFormatError("multiple_at")
+
+    local, domain = parts
+    _validate_email_local(local)
+    _validate_email_domain(domain)
+
+
+def _validate_email_local(local: str) -> None:
+    if not local:
+        raise EmailFormatError("empty_local")
+    if len(local) > MAX_EMAIL_LOCAL_LENGTH:
+        raise EmailFormatError("local_too_long", max_length=MAX_EMAIL_LOCAL_LENGTH)
+    if local.startswith(".") or local.endswith("."):
+        raise EmailFormatError("local_edge_dot")
+    if ".." in local:
+        raise EmailFormatError("local_double_dot")
+    # 只报原因码，不回显是哪个字符（否则等于把输入反射回去）
+    if any(ch not in _LOCAL_ALLOWED for ch in local):
+        raise EmailFormatError("local_char")
+
+
+def _validate_email_domain(domain: str) -> None:
+    if not domain:
+        raise EmailFormatError("empty_domain")
+    if any(ch not in _DOMAIN_ALLOWED for ch in domain):
+        raise EmailFormatError("domain_char")
+    if "." not in domain:
+        raise EmailFormatError("domain_no_dot")
+    if domain.startswith(".") or domain.endswith("."):
+        raise EmailFormatError("domain_edge_dot")
+
+    for label in domain.split("."):
+        if not label:
+            # 与"无前后点"不同：`x..com` 的前后点检查是过的
+            raise EmailFormatError("domain_empty_label")
+        if len(label) > MAX_EMAIL_LABEL_LENGTH:
+            raise EmailFormatError("domain_label_too_long", max_length=MAX_EMAIL_LABEL_LENGTH)
+        if label.startswith("-") or label.endswith("-"):
+            raise EmailFormatError("domain_label_edge_hyphen")

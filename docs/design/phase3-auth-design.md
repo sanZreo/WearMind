@@ -321,6 +321,25 @@ GET /auth/csrf                  （需有效会话）
 
 > 明确承认：`lower()` 只处理 ASCII 大小写，对含非 ASCII 的国际化邮箱可能产生歧义。Phase 3 的格式校验只接受 ASCII 域名与常规字符集，国际邮箱暂不支持 —— 这比"看起来支持但唯一性不可靠"要好。
 
+#### 6.4.1 邮箱规则的逐条裁决（2026-10-26，决策 D10）
+
+上表第 3 行只给了主干规则（单个 `@`、本地 1–64、域名含点且仅 `[a-z0-9.-]`、无前后点、总长 ≤254）。T1 实现 `validate_email_shape()` 时，下列边界**必须有确定答案**但文档原先没写，于是一条条提出并已裁决。**以下内容是产品规则的正式口径，不是"实现细节"**；T5（注册/登录）、T6（限流与错误映射）、T7（身份解析）一律以此为准，不得在路由层另立一套。
+
+本地部分允许的字符集（G1）明确为：ASCII 字母、数字、点 `.`，以及 RFC 5322 atext 定义的这些标点 —— `!#$%&'*+-/=?^_{|}~` 与反引号（**这一串里没有空格，空格不在允许集内**）。空格、引号、控制字符、非 ASCII 一律拒绝。
+
+| # | 事项 | 裁决 | 落地含义 |
+|---|---|---|---|
+| **G0** | 规范化与校验的接口契约 | **保持现状**：`normalize_email()` 只做 `strip().lower()`；`validate_email_shape()` **只接受规范化后的入参**，入参未规范化（含大写、首尾空白）→ 抛 `not_normalized` | T5/T6 固定写两行：先 `normalize_email` 再 `validate_email_shape`；**写库与身份匹配一律用规范化后的值**，禁止把原始输入写进 `subject`（否则 `A@x.com` 与 `a@x.com` 会变成两个账号且不报错） |
+| **G1** | 本地部分字符集 | **保留现有 RFC 5322 atext 风格字符集**（见上段）；**不改成**更窄的 `a-z0-9._%+-` | `o'brien@x.com` 接受；`用户@x.com` 拒绝（国际邮箱暂不支持，见本节末段） |
+| **G2** | 域名标签首尾连字符 | **保持现状：拒绝**（DNS 的 LDH 规则） | `alice@-.com`、`alice@example-.com` 非法 |
+| **G3** | 域名连续点（空标签） | **保持现状：拒绝** | `alice@exa..mple.com` 非法；原因码 `domain_empty_label` 与"前后点"分开，便于排障 |
+| **G4** | 单个域名标签长度 | **保持现状：≤ 63**（DNS 硬上限） | 64 字符的标签会被拒；总长上限仍为 254 |
+| **G5** | 最短邮箱形态 | **保持现状：不额外设总长度下限**；空串仍拒绝（`blank`） | `a@b.c` 合法；**不得**新增"至少 6 字符"之类的产品限制 |
+| **G6** | TLD 长度与字母要求 | **暂不增加**"TLD ≥ 2 字符"或"TLD 必须含字母" | `a@x.c`、`a@1.2` 当前**会通过**。这是**有意的产品选择，不是遗漏**：文档没有依据，加规则等于替产品定义"什么样的域名算真实域名"。将来收紧只改纯函数两行，不影响 `auth_identities` 表结构 |
+| **G7** | 总长度检查的位置 | **两处都要有**（纵深，不是重复）：Pydantic schema 提前粗筛 + `validate_email_shape()` 内部总长 ≤ 254 | 纯函数侧 T1 已落地；**schema 侧目前尚不存在**（仓库里还没有 `app/schemas/`），T4/T5 新增认证 schema 时**不得省略**这条粗筛。理由：纯函数必须自身完整——任何不经 schema 的调用路径（脚本、内部工具、将来的批量导入）都不能绕过上限 |
+
+> **G0 是被刻意变严的一处**。让 `validate_email_shape()` 自己 `strip().lower()` 看起来更"好用"，但它会让调用方自然写出 `validate(raw)` 然后**把 `raw` 写进 `subject`** —— 正是本节开头警告的双账号事故，而且不会有任何报错。代价只是调用方多写一行。
+
 ### 6.5 `email_verified=false` 且允许登录：这不是"小瑕疵"，是三条硬限制
 
 | 风险 | 具体后果 | 为什么本轮接受 | 缓解 |
@@ -495,6 +514,20 @@ SELECT id, user_id, issued_at, last_seen_at, absolute_expires_at
 也就是说并发上限**不是**可以随手调大的参数：在这台机器上把它提到 8 就会突破 §8.1 自己的验收标准。
 
 **测量方法的坑（记下来，否则下次还会踩）**：第一次测量用了后台线程每 2 ms 采样 `WorkingSetSize` 以取峰值内存，结果同参数的 `verify` 中位数被抬高到 103.1 ms（vs 干净测量的 72.2 ms，+43%）。采样线程本身在抢 GIL 与调度。**耗时与内存必须分两次进程测**：测耗时不挂采样线程，测内存时再挂。定参只用干净的那次。
+
+### 8.3 `AUTH_HASH_CONCURRENCY` 的落地时点与边界校验（2026-10-26，决策 D11／T1 收尾编号 R1）
+
+T1 只完成"**量出来 + 定下值**"，**没有**落地配置字段与信号量：T1 结束时 `config.py` 里并不存在 `AUTH_HASH_CONCURRENCY`，`app/core/security.py` 也没有任何并发控制。这是**已裁决的时点安排，不是遗漏**：
+
+| 项 | 裁决 |
+|---|---|
+| 本轮（T1 收尾）是否补配置字段 | **不补**。T1 的范围锁定在密码哈希与邮箱纯函数，避免把"限流/并发"这类需要路由层才能验证的东西混进来 |
+| 何时落地 | **T5**（统一错误与防枚举）时，把 `Settings.auth_hash_concurrency` 与真实的密码哈希并发信号量**一起**落地，两者必须同时生效，不允许只加配置不接线 |
+| 默认值 | **4**。这是 §8.1/§8.2 的实测结论（256 MiB ≈ 最紧可用内存的 22%，卡在 25% 上限内） |
+| 边界校验 | 必须是可配置的 `Settings` 字段并做范围校验：`1 ≤ N ≤ 4`，超出范围在**启动期**就报 `ValidationError`（不是运行期才发现） |
+| 能否上调 | **不得**上调到 4 以上。上调必须同时满足三条：重新做一次本机可用内存与峰值 RSS 实测、重算 25% 上限、由用户显式授权。在这台机器上取 8 就是 512 MiB / 44%，直接突破 §8.1 自定的验收标准 |
+
+> 换句话说：**这个上限是测量出来的资源约束，不是一个可以随手调的调优参数。** 把它写成可配置项的目的是"在更小的机器上能调低"，而不是"在更大的机器上随手调高"。
 
 ---
 
@@ -801,6 +834,8 @@ def test_login_failures_are_indistinguishable(api_client):
 
 ### 11.1 部署假设（先承认边界，再谈策略）
 
+> **已确认的验收前提（2026-10-26，决策 D12）**：Phase 3 **按单实例、单 worker 验收**。下表因此不是"暂定假设"，而是本阶段的正式验收口径 —— 进程内限流的保证范围**只到下表中"单实例、单 worker"这一行为止**，任何文字都不得把它写成多实例通用保证。
+
 | 项 | 本阶段假设 | 含义 |
 |---|---|---|
 | 部署形态 | **单实例、单 worker**（`uvicorn --workers 1`） | 进程内计数器是**唯一**计数源，此时"全局一致"恰好等价于"进程内一致" |
@@ -1018,11 +1053,11 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 
 | 编号 | 任务 | 主要产出 | 依赖 |
 |---|---|---|---|
-| T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并定 `AUTH_HASH_CONCURRENCY`（§8.1）；`normalize_email()` / `validate_email_shape()` | — |
+| T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并**定下** `AUTH_HASH_CONCURRENCY`（§8.1，实测见 §8.2）；`normalize_email()` / `validate_email_shape()`（规则口径见 §6.4.1）。**配置字段与并发信号量不在 T1，移到 T5**（§8.3，决策 D11） | — |
 | T2 | 数据模型 | `AuthIdentity` / `Session` 模型 + Alembic 迁移（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`；含 `upgrade`/`downgrade`） | T1 |
 | T3 | 会话服务 | `app/services/session_service.py`：`issue` / `resolve`（四判据写在 SQL 里）/ `revoke` / `revoke_others` / `renew`（**条件 UPDATE 返回 rowcount**）/ `purge_expired`；令牌生成与 `SHA-256`。**续期的事务边界已单独落地**在 `app/services/session_renewal.py::renew_last_seen`（S1 裁决 A，见 §15.1），T3 的 `renew` 必须复用它、**不得另写一份 commit 逻辑** | T2 |
 | T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
-| T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化 | T4 |
+| T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化；**`Settings.auth_hash_concurrency`（默认 4，范围 1–4，启动期校验）+ 密码哈希并发信号量**（§8.3，决策 D11：两者必须同时落地，不得只加配置不接线） | T4 |
 | T6 | 限流 | `RateLimiter` 协议 + `MemoryRateLimiter`（滑动窗口 + 退避，**时钟注入**）+ `Depends` 注入 + key 构造集中 | T4 |
 | T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名按 `COOKIE_NAME_PREFIX` **只认当前环境一个**（§9.1，生产不读无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`，会话分支用 `origin=UserOrigin.authenticated`；**进程级 `auth_mode` 保持两值**（`session` 不是进程级事实，它是单请求的身份来源），请求级来源记入 `UserContext.origin`（T7 起出现 `authenticated`），审计日志输出 `identity_source`；**续期必须调用 `session_renewal.renew_last_seen`**（§15.1） | T3, T4 |
 | T8 | CSRF 令牌与来源校验 | 令牌生成/校验纯函数（HMAC，key = `token_hash`）；`require_origin` 依赖；`require_csrf` 依赖；按 §9.6 矩阵挂载；**CORS 收敛（强制项）**：把 `apps/api/app/main.py` 的 `allow_headers=["*"]` 改为显式列表（至少 `Content-Type`、`X-CSRF-Token`），`allow_credentials=True` 保留但不得与任何 `*` 通配并存；补 `Vary: Origin` 与 `no-store`（§9.2 现状偏差） | T3, T4 |
@@ -1136,13 +1171,13 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | `app/services/identity.py::resolve_user_context` | ✅ **签名会变**（不是"只换实现"） | 现签名 `(session: Session)` 读不到 Cookie，T7 必须改为可访问 `Request`；`app/api/deps.py::get_user_context` 需同步传参。**本行修正了此前"只替换实现"的说法**——签名不变就取不到 Cookie，任务不可实现 |
 | `errors.py` 异常处理器 | ✅ **需要改**（2026-10-25 已完成） | 原判断"❌ 不改"是**错的**：`AuthenticationRequired` 是 401 的唯一出口，而会话 Cookie 是 `HttpOnly`、前端 JS 删不掉，只能由服务端在 401 上下发 `Set-Cookie: ...; Max-Age=0`。已给 `AppError` 增加可选 `headers`（默认 `None`，现有调用零改动），`_app_error_handler` 透传给 `JSONResponse`；回归测试 `apps/api/tests/test_error_headers.py`（3 例，改动前必红）。响应信封形状不变 |
 | `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试。**`auth_mode` 仍两值**（`development_identity` / `unauthenticated`），**不得**为展示 `session` 而改造它 —— `session` 是单请求事实，属于请求级的 `UserContext.origin`，不是进程配置（§13、§15.1） |
-| 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划 | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
+| 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划。⚠️ `AUTH_HASH_CONCURRENCY` 的字段**当前尚未存在**，按 D11 于 T5 与信号量一起落地（§8.3） | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
 | `sessions` / `auth_identities` | ✅ 新增 | 一次迁移 |
 | 迁移 | ✅ 新增 1 个 revision | 需验证 `upgrade` → `downgrade` → `upgrade` 往返 |
 
 ---
 
-## 18. 决策记录（**已于 2026-10-25 确认，不再阻塞**）
+## 18. 决策记录（**已于 2026-10-25 / 2026-10-26 两轮确认，不再阻塞**）
 
 ### 18.1 你已明确拍板的（D1–D3）
 
@@ -1175,6 +1210,16 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 |---|---|---|---|
 | **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + 5 个用例；T3 必须复用，失效条件与逐项验收清单见 **§15.1** |
 | **D9** | `auth_mode` 是否三值 | **不拆成三值**：进程级 `auth_mode` 保持两值，请求级来源用 `UserContext.origin`（已有 `authenticated`），审计日志输出 `identity_source` | `config.py` / `health.py` **都不用改**；只影响 T7 构造 `UserContext` 与 T9 的日志字段（§13、§17） |
+
+### 18.5 2026-10-26 第三轮裁决（D10、D11、D12）
+
+T1 实现 `validate_email_shape()` 时暴露出 §6.4 未写明的 8 处边界，`AUTH_HASH_CONCURRENCY` 的落地时点需要明确，Phase 3 的部署验收前提也需要定稿。**全部已裁决，逐条规则写在 §6.4.1、§8.3 与 §11.1，此处只做决策索引**（避免同一条规则在两处各写一份、将来改一处忘另一处）。
+
+| # | 决策 | 结论 | 规则原文位置 / 对实现的影响 |
+|---|---|---|---|
+| **D10** | 邮箱边界规则（G0–G7） | **全部按现有实现口径冻结**：G0 校验只接受规范化入参；G1 本地部分保留 RFC 5322 atext 风格；G2 拒绝标签首尾 `-`；G3 拒绝空标签；G4 单标签 ≤63；G5 不设最短下限；G6 **暂不加** TLD 长度/字母规则（有意选择）；G7 schema 与纯函数**两处都查** 254 | 规则原文见 **§6.4.1**。T5/T6 必须写成"先 `normalize_email` 再 `validate_email_shape`"，且写库/匹配一律用规范化后的值；G6 的宽松口子属知情接受，将来收紧不影响表结构 |
+| **D11** | `AUTH_HASH_CONCURRENCY` 的落地时点 | **本轮不加配置字段、不加信号量**；默认值 **4** 与真实信号量一起放到 **T5** 落地；实现时必须是 `Settings` 字段（默认 4、范围 1–4、启动期校验）；**不得上调 4**，除非重新实测内存并获得显式授权 | 见 **§8.3** 与 §15 的 T1/T5 两行。T1 只承担"实测并定值"，不承担"接线" |
+| **D12** | Phase 3 的部署验收前提 | **按单实例、单 worker 验收**（`uvicorn --workers 1`）。进程内限流与进程内并发上限的保证范围只到该前提为止 | 见 **§11.1**。T6 的限流测试以单 worker 跑通为准，不得声称"多实例下限流有效"；`AUTH_HASH_CONCURRENCY` 的取值不受此项影响（那是内存约束，§8.3）。若将来要上多 worker，T6 必须改为外部存储限流 |
 
 ---
 
@@ -1219,12 +1264,12 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | CSRF 承载方式（v2 修订） | ✅ **已改**：响应体下发 + 会话绑定 HMAC；删除 `wm_csrf` Cookie；新增 `GET /auth/csrf` |
 | 接口形状 | ✅ 已随 v2 更新（§14 / §9.6） |
 | 安全复审 | ✅ v2 已完成五类问题的修订，见 `docs/planning/phase3-auth-design-review.md` |
+| §18 D8–D9（续期用 A 方案 / `auth_mode` 不拆三值） | ✅ **已拍板**（2026-10-25） |
+| §18 **D10**（邮箱边界 G0–G7） | ✅ **已拍板**（2026-10-26），规则原文见 **§6.4.1** |
+| §18 **D11**（`AUTH_HASH_CONCURRENCY` 落地时点） | ✅ **已拍板**（2026-10-26），见 **§8.3** |
+| §18 **D12**（单实例、单 worker 验收前提） | ✅ **已拍板**（2026-10-26），见 **§11.1** |
+| T1（依赖 + 密码哈希 + 邮箱工具） | ✅ **已完成并已提交**：`argon2-cffi 25.1.0`、`app/core/security.py`、`tests/test_security.py`、`tests/test_email.py`；实测数据见 §8.2，邮箱规则口径见 §6.4.1 |
 
-**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 104 项）并**单独提交**，不推送。开工前先做 T1 的哈希**耗时 + 并发内存**实测，用实测值定 Argon2id 参数与并发上限。
+**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **180 项**：127 + 53）并**单独提交**，不推送。T1 已全部提交完毕：密码哈希先成一笔提交，邮箱工具（`security.py` 邮箱段 + `tests/test_email.py`）与本文档的 D10/D11/D12 修订合成另一笔提交。因此 T2 的迁移仍会是独立的一笔 —— "规则变更"与"表结构变更"可以分开审。T2 可以开工。
 
-**仍然阻塞开工的两件事**（都需要你一句话）：
-
-1. **是否现在开写 T1**：会新增 `argon2-cffi` 依赖并产生第一次迁移，属实质代码改动。
-2. **4 个未推送提交是否先推**（`5d6bdd0` / `e90b8f6` / `91db427` / `fa6d1d3`）：建议先推，避免认证代码的提交与这批文档混在一起推。
-
-> 另需你决定（不阻塞 T1，但会影响 Phase 3 验收口径）：**Phase 3 是否只按"单实例单 worker"验收**（§11.1）。如果预期很快要上多 worker，限流与 `AUTH_HASH_CONCURRENCY` 的设计都要提前调整。
+**不再有阻塞开工的事项**：原先两项（是否开写 T1、T1 邮箱部分未提交）均已解决；部署前提已由 **D12** 定为单实例、单 worker。
