@@ -10,9 +10,10 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.deps import enforce_global_ip_limit
 from app.api.v1.router import api_router
 from app.api.v1.routes import health
 from app.core.config import get_settings
@@ -27,13 +28,16 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    logger.info("== %s v%s 启动，环境=%s ==", settings.app_name, settings.app_version, settings.app_env.value)
+    logger.info(
+        "== %s v%s 启动，环境=%s ==",
+        settings.app_name,
+        settings.app_version,
+        settings.app_env.value,
+    )
     logger.info("配置概览: %s", settings.safe_summary())
 
     if not settings.database_configured:
-        logger.warning(
-            "DATABASE_URL 未配置 —— 数据库功能不可用（不代表进程故障）"
-        )
+        logger.warning("DATABASE_URL 未配置 —— 数据库功能不可用（不代表进程故障）")
     else:
         db = check_database()
         log = logger.info if db.connected else logger.warning
@@ -83,7 +87,10 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
+        # 显式白名单，**不用 `*`**（§9.2 / T8a 强制项）：`allow_credentials=True`
+        # 与任何 `*` 并存都会让浏览器按"任意源 + 任意头"放行，等于把 CORS 关掉。
+        # `X-Request-ID` 在列表里是因为中间件**会读**这个入站头（见 `core/middleware.py`）。
+        allow_headers=["Accept", "Content-Type", "Origin", "X-CSRF-Token", "X-Request-ID"],
         expose_headers=["X-Request-ID"],
     )
 
@@ -91,7 +98,13 @@ def create_app() -> FastAPI:
 
     # 运维入口放在根路径；同时提供带版本前缀的别名，便于 API 客户端统一调用
     app.include_router(health.router)
-    app.include_router(api_router, prefix=settings.api_v1_prefix)
+    # 全局 IP 限流（§11.3：300 次/分钟）挂在 `/api/v1` 整组上：它保护的是"整套 HTTP 面"，
+    # 而 `/health` 不进这层 —— 运维探针被限流会让故障排查更困难，且它不含用户数据（§9.6）。
+    app.include_router(
+        api_router,
+        prefix=settings.api_v1_prefix,
+        dependencies=[Depends(enforce_global_ip_limit)],
+    )
 
     @app.get("/", include_in_schema=False)
     def root() -> dict[str, str]:

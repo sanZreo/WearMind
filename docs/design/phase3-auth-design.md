@@ -118,12 +118,12 @@
 
 | 类别 | 本项目的具体形态 | 对策（编号对应 §15 任务） |
 |---|---|---|
-| **S**poofing 冒充 | 伪造 Cookie；猜令牌；用开发身份冒充 | 256-bit 随机令牌；只存哈希；开发身份三重环境门禁（T2, T8） |
+| **S**poofing 冒充 | 伪造 Cookie；猜令牌；用开发身份冒充 | 256-bit 随机令牌；只存哈希；开发身份三重环境门禁（T2, T8a） |
 | **T**ampering 篡改 | 改 `user_id` / `public_id` / `item_id` 提权 | 身份只从会话推导；仓储强制 `WHERE user_id=?`（已实现）；越权返回 404（T7） |
 | **R**epudiation 抵赖 | 说不清"谁在什么时候登录/退出" | 结构化审计事件，只记事件与 `public_id`，不记凭据（T9） |
 | **I**nformation disclosure 信息泄漏 | 登录报错区分"账号不存在/密码错"；日志打印令牌；响应体回显密码 | 统一 `401 invalid_credentials`；日志脱敏（已有 `***` 掩码实践）；Pydantic `extra="forbid"` + 响应模型不含敏感字段（T5, T9） |
 | **D**enial of service 拒绝服务 | 暴力破解登录；超长密码打爆 Argon2 | 登录限流 + 指数退避；密码长度上限 128 字符（T6） |
-| **E**levation of privilege 提权 | 会话固定；改密后旧会话仍有效；`origin` 被伪造成 `authenticated` | 登录时**换发新令牌**；改密撤销其他会话；`origin` 由服务端赋值（T3, T8） |
+| **E**levation of privilege 提权 | 会话固定；改密后旧会话仍有效；`origin` 被伪造成 `authenticated` | 登录时**换发新令牌**；改密撤销其他会话；`origin` 由服务端赋值（T3, T8b） |
 
 ### 3.4 关键滥用场景（逐条给结论）
 
@@ -209,10 +209,10 @@
   ├─ 不存在 → 仍执行一次等参数的假哈希校验（§10.3），返回统一 401
   ├─ Argon2id 校验失败 → 统一 401（不区分"无此账号"与"密码错"）
   ├─ 成功 → 新建 session（32B 随机令牌），存 SHA-256 哈希
-  └─ 200 { user, csrf_token }            ← CSRF 令牌随响应体下发，前端存内存
+  └─ 200 { user }                        ← T4 阶段响应只有 user（D21）
        + Set-Cookie: wm_session=<raw>; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800; [Secure]
 
-首次进入 / 刷新页面 / 令牌过期后重新取
+首次进入 / 刷新页面 / 令牌过期后重新取（**T8a 起才存在该端点**）
 GET /auth/csrf                  （需有效会话）
   └─ 200 { csrf_token, expires_in }     Cache-Control: no-store
 
@@ -221,10 +221,17 @@ GET /auth/csrf                  （需有效会话）
   ├─ 2. 解析会话：Cookie → SHA-256 → 查 sessions.token_hash
   │     └─ 无此哈希 / 已撤销 / 过绝对期 / 过空闲期 → 401 + Set-Cookie 清除
   ├─ 3. 校验 X-CSRF-Token：HMAC 以 session_token_hash 为密钥，覆盖 nonce+ts
-  │     └─ 缺失 / 不匹配 / 过 TTL → 403 csrf_validation_failed
+  │     └─ 缺失 / 不匹配 / 过 TTL → 403 csrf_token_missing | csrf_token_invalid | csrf_token_expired
+  │        （§10 的三个码；**不合成一个** `csrf_validation_failed` —— v1 的名称已废弃）
   ├─ 4. 节流滑动续期：条件 UPDATE 命中时，同一响应里重发 Set-Cookie（§7.2）
   └─ 5. 构造 UserContext(origin=authenticated, session_id=...) → 仓储
 ```
+
+> **阶段标注（2026-10-26 裁决 D21/D26）**：上图是**目标态**，不是"一个阶段全部落地"。
+> T4 只落 `POST /auth/register` + `POST /auth/login`（响应体 `{ user }`，**不含 `csrf_token`**，
+> 另加最小 `Origin` 校验）；`/auth/csrf` 与响应体里的 `csrf_token` 归 **T8a**；
+> `GET /auth/me` / `GET /auth/sessions` 归 **T7**；`logout` / `DELETE /auth/sessions/{id}` /
+> `POST /auth/password` 归 **T8b**。端点级归属见 §14 的脚注，任务级见 §15。
 
 **选它的三条决定性理由**
 
@@ -307,7 +314,9 @@ GET /auth/csrf                  （需有效会话）
 >
 > 后两个值不是"顺手多写的"：排障时第一个要回答的问题是"人是怎么掉线的"，而主动侧已有三个互斥答案 —— `logout` 自己点了退出、`password_change` 改密后被其它设备挤掉、`admin` 被管理员踢掉。**自然过期同样要分两种**：`idle_expired`（7 天没来，用户可以靠"多来几次"避免）与 `absolute_expired`（30 天硬上限，来得多勤都快不过它）。合成一个 `expired` 会让"我是不是太久没登录"与"我是不是必须重新登录了"这两个完全不同的问题共用一条日志，而区分它们只需要多一个枚举值。
 >
-> 写入分工：三个主动值由业务流程指定；两个过期值应在"读到存在但已过期的行"时由收尾逻辑写入 —— 该收尾的落点**尚未裁决**，见 §18.7 的 **D20**（与 §15.1 的 A 方案冲突）。
+> 写入分工：三个主动值由业务流程指定；两个过期值 `idle_expired` / `absolute_expired` **在 D20 = ① 下不由服务端写入** —— 会话解析分支保持纯读，过期行不落 `revoked_at` / `revoked_reason`，审计缺口用查询发现（§7.2 的"过期后的收尾"行、§18.7 D20）。**六个取值仍全部保留在 CHECK 里**：它们是对外契约的一部分，将来若批准"①+"（两阶段记账，见 §19）即可用上，现在删掉反而要多改一次迁移。
+>
+> **`DELETE /auth/sessions/{id}` 的取值（2026-10-27 裁决，Round 23 落地）**：用户在自己的设备列表里删掉**自己的一台**设备，记 **`logout`**，不记 `admin` —— `admin` 的语义是"**被管理员踢掉**"，写错会把"用户自己收回了旧设备"误导成"管理员介入过"，而审计日志里这个值会被当事实读。代价是"退出当前设备"与"删掉其他设备"目前在审计里**无法区分**；**将来如需区分，须新增枚举值（如 `device_deleted`）并配一个 CHECK 约束迁移**（`REVOKED_REASONS` + 迁移 + 本节三处同步）。本阶段不建迁移，因此统一记 `logout`。实现上收在 `auth_service.SESSION_DELETE_REASON` 一个常量里。
 
 > **v2 说明：CSRF 令牌不建列。** 令牌由 `HMAC-SHA256(key = token_hash, msg = "wm-csrf-v1" || nonce || ts)` 现场生成与校验（§9.3），因此不需要存储、不需要轮换表，会话一撤销令牌自动失效。这是把"CSRF 状态"折叠进"会话状态"的直接收益。
 
@@ -317,11 +326,23 @@ GET /auth/csrf                  （需有效会话）
 
 | 环节 | 规则 | 归属 | 为什么不能放到别处 |
 |---|---|---|---|
-| 1. 传入 | 请求体 `email` 为 `str`，`extra="forbid"`；长度先做粗筛（≤254） | Pydantic schema | 防止超长输入进入 SQL 参数与日志 |
+| 1. 传入 | 请求体 `email` 为 `str`，`extra="forbid"`；长度先做粗筛（≤254） | Pydantic schema（`app/api/v1/schemas/auth.py`） | 防止超长输入进入 SQL 参数与日志 |
 | 2. 规范化 | `normalize_email(raw) = raw.strip().lower()` —— **唯一入口**，注册 / 登录 / 改密 / 将来找回密码全部调用 | `app/core/security.py` 或 `app/services/email.py` | 分散实现必然出现 `A@x.com` 与 `a@x.com` 两个账号 |
 | 3. 格式校验 | 单个 `@`；本地部分 1–64 字符且**不以点开头/结尾**、无连续点；域名含 `.`、仅 `[a-z0-9.-]`、无前后点；总长 ≤254。**不追求 RFC 5322 全集** | 同上，纯函数 | 用"严格 RFC 正则"既不可读也仍然会拒绝合法地址，收益为负 |
 | 4. 唯一性 | **只由数据库约束 `uq_auth_identities_provider_subject` 裁决** | 数据库 | 应用层 `SELECT ... WHERE subject=?` 再 `INSERT` 在并发下是 TOCTOU 漏洞 |
-| 5. 冲突处理 | 捕获该唯一约束的 `IntegrityError` → `409 email_taken`；**同一个事务内整体回滚**，不留孤儿 `users` 行 | 服务层 | 先建 `users` 再建身份若失败不回滚，会留下"没有登录方式的空账号" |
+| 5. 冲突处理 | 捕获该唯一约束的 `IntegrityError` → **先 `rollback()`、再**返回 `409 email_taken`；**识别依据是约束名** `uq_auth_identities_provider_subject`，不是"凡 `23505` 即邮箱重复"（`users.public_id` 也有 UNIQUE）；**同一个事务内整体回滚**，不留孤儿 `users` 行 | `app/services/auth_service.py`（**用例级服务**，拥有注册事务，D23） | 先建 `users` 再建身份若失败不回滚，会留下"没有登录方式的空账号" |
+
+**约束名从哪里读（实现时必须核对的字段，2026-10-26 补）**
+
+「按约束名判定」在文档里是一句话，落到 psycopg 3 上是一个具体字段 —— 写错位置就会静默失效：
+
+| 要求 | 具体做法 |
+|---|---|
+| 读 `exc.orig.diag.constraint_name` | SQLAlchemy 的 `IntegrityError.orig` 是 DBAPI 异常；psycopg 3 在同名 `diag`（`Diagnostic`）上提供 `constraint_name` / `table_name` / `sqlstate`。**判定顺序是：先断言 `sqlstate == "23505"`，再比对 `constraint_name == "uq_auth_identities_provider_subject"`** |
+| 不得从异常消息文本里匹配 | 消息随 PG 版本、`lc_messages`、locale 变化，还可能被日志脱敏改写；按文本分支会在换环境后**静默失效** —— 表现是 409 变成 500，或更糟：别的约束冲突被当成"邮箱重复" |
+| `constraint_name` 为空 → **不得**当作邮箱冲突 | 某些失败路径（手工 `RAISE`、其他驱动、嵌套事务重抛）可能不给约束名。此时按"未知完整性错误"上抛，**绝不**降级为 `409 email_taken`。误判会把"其他唯一约束炸了"伪装成"邮箱重复"，掩盖真实故障 |
+| 两条分支都必须有测试锁死 | T4 至少要一对用例：**约束名匹配 → 409**；**同事务内制造另一个唯一冲突（如重复的 `users.public_id`）→ 不是 409**。只测前者只验证了"能判对"，没验证"不会判错" |
+| 换驱动时的复核点 | `diag` 是 psycopg 3 的属性（psycopg2 同为 `e.diag.constraint_name`）；若将来换驱动或改 async 版本，这一处是**必须重跑上述两条测试**的检查点 |
 
 **并发注册的具体时序**（必须写进测试）：
 
@@ -332,6 +353,16 @@ GET /auth/csrf                  （需有效会话）
          ├─ 数据库唯一索引串行化：一个成功，另一个抛 IntegrityError(23505)
          └─ 失败方：ROLLBACK → 409 email_taken（不是 500，也不是 201）
 ```
+
+**事务所有权与提交/回滚点（2026-10-26 裁决 D23 —— 本文档唯一权威表述，其他章节不得另立一套）**
+
+| 层 | 拥有事务？ | 说明 |
+|---|---|---|
+| 路由（`app/api/v1/routes/auth.py`） | **否** | 只做 HTTP 输入输出、调用用例服务；**不** `commit()`、**不** `rollback()` |
+| 用例级服务（`app/services/auth_service.py`） | **是（唯一）** | `register()` 依次写 `users` → `auth_identities` → `sessions`，**全部成功后一次性 `commit()`**；任一步失败（含唯一约束冲突）**先 `rollback()`**、再转换或上抛错误 |
+| 构件级服务（`session_service` / `session_renewal`） | **否**（`session_renewal` 是 D8 的唯一例外） | 见 D17 与 §15.1：`session_service` 的五个函数一律不提交；`renew_last_seen` 按其自身裁决在 `rowcount==1` 时提交，**不得**借此把提交权扩张到任何其他写入 |
+
+**为什么提交点必须落在"用例级"而不是路由或构件级**：注册要三张表同生共死，任何一处提前提交都会留下半成品（`users` 有了、`auth_identities` 没有 = 一个永远登不进去的空账号）；反过来，让每个路由自己记得回滚，漏一次就是脏数据。只有**知道整个用例边界**的那一层能稳定地承担这件事。
 
 **不做的**：不做"邮箱变更"功能（Phase 3 范围外）；不做大小写敏感登录（现实中只会造成"我明明注册过"的困惑）；不引入 `citext` 扩展（多一个部署依赖，换不到任何安全性）。
 
@@ -352,7 +383,7 @@ GET /auth/csrf                  （需有效会话）
 | **G4** | 单个域名标签长度 | **保持现状：≤ 63**（DNS 硬上限） | 64 字符的标签会被拒；总长上限仍为 254 |
 | **G5** | 最短邮箱形态 | **保持现状：不额外设总长度下限**；空串仍拒绝（`blank`） | `a@b.c` 合法；**不得**新增"至少 6 字符"之类的产品限制 |
 | **G6** | TLD 长度与字母要求 | **暂不增加**"TLD ≥ 2 字符"或"TLD 必须含字母" | `a@x.c`、`a@1.2` 当前**会通过**。这是**有意的产品选择，不是遗漏**：文档没有依据，加规则等于替产品定义"什么样的域名算真实域名"。将来收紧只改纯函数两行，不影响 `auth_identities` 表结构 |
-| **G7** | 总长度检查的位置 | **两处都要有**（纵深，不是重复）：Pydantic schema 提前粗筛 + `validate_email_shape()` 内部总长 ≤ 254 | 纯函数侧 T1 已落地；**schema 侧目前尚不存在**（仓库里还没有 `app/schemas/`），T4/T5 新增认证 schema 时**不得省略**这条粗筛。理由：纯函数必须自身完整——任何不经 schema 的调用路径（脚本、内部工具、将来的批量导入）都不能绕过上限 |
+| **G7** | 总长度检查的位置 | **两处都要有**（纵深，不是重复）：Pydantic schema 提前粗筛 + `validate_email_shape()` 内部总长 ≤ 254 | 纯函数侧 T1 已落地；**schema 侧目前尚不存在**（现有 `apps/api/app/api/v1/schemas/` 只有 `item.py`，没有认证 schema），T4 新增 `schemas/auth.py` 时**不得省略**这条粗筛。理由：纯函数必须自身完整——任何不经 schema 的调用路径（脚本、内部工具、将来的批量导入）都不能绕过上限 |
 
 > **G0 是被刻意变严的一处**。让 `validate_email_shape()` 自己 `strip().lower()` 看起来更"好用"，但它会让调用方自然写出 `validate(raw)` 然后**把 `raw` 写进 `subject`** —— 正是本节开头警告的双账号事故，而且不会有任何报错。代价只是调用方多写一行。
 
@@ -440,10 +471,10 @@ SELECT id, user_id, issued_at, last_seen_at, absolute_expires_at
 | 节流阈值 | `5 分钟`。即「距上次记录 ≥5 分钟」才真正写库 |
 | 写入语句（条件更新，无读-改-写） | `UPDATE sessions SET last_seen_at = now() WHERE id = :sid AND revoked_at IS NULL AND absolute_expires_at > now() AND last_seen_at < now() - interval '5 minutes'` |
 | 为何不先 SELECT 再 UPDATE | 读-改-写在并发下会丢失更新，且要额外锁；条件更新是幂等的，多个并发请求只有一个 `rowcount=1`，其余为 0，天然正确 |
-| 何时重发 `Set-Cookie` | **仅当** ① 登录/注册签发新会话；② 上述条件更新 `rowcount=1`；③ 401 清除路径；④ 退出清除路径。其余情况一律不发 |
+| 何时重发 `Set-Cookie` | **仅当** ① 登录/注册签发新会话（**T4**）；② 上述条件更新 `rowcount=1`（**T7**）；③ 401 清除路径（**T7**）；④ 退出清除路径（**T8b**）。其余情况一律不发 |
 | `Max-Age` 取值 | `Max-Age = min(7 天, absolute_expires_at - now)`（秒）。正常情况恒为 `604800`；当会话接近 30 天绝对上限时自动缩短，保证 Cookie 不会比会话活得久 |
 | 绝对过期如何检查 | 每次校验都在 SQL 里比 `absolute_expires_at > now()`（§7.1），**与 `Max-Age` 无关**。不依赖浏览器"记得"过期时间 —— 客户端时钟、休眠唤醒、手动改系统时间都会让本地过期不可信 |
-| 过期后的收尾 | 读到"存在但已过期"的行时，best-effort 写 `revoked_at` + `revoked_reason`（`idle_expired` / `absolute_expired`），并返回 401 + 清 Cookie。**写失败不影响 401**（宁可漏记审计，不可漏放行） |
+| 过期后的收尾 | **（2026-10-26 裁决 D20 = ①，本行的写入部分不实现，见 §18.7）** 读到"存在但已过期"的行时返回 401 + 清 Cookie；**不写** `revoked_at` / `revoked_reason` —— 解析阶段保持纯读，续期是唯一的会话写入点，审计缺口改由查询发现。原表述"best-effort 写 `revoked_at` + `revoked_reason`"与 §15.1 的 A 方案互斥，已按后者取舍 |
 | 已撤销/已过期时的 Cookie | 401 响应附 `Set-Cookie: wm_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax; [Secure]`，让前端下一次请求就是干净的未登录态 |
 | 并发请求 | 见 §7.4 |
 
@@ -556,8 +587,8 @@ T1 只完成"**量出来 + 定下值**"，**没有**落地配置字段与信号�
 
 | 属性 | 会话 Cookie |
 |---|---|
-| 名称（开发） | `wm_session` |
-| 名称（生产，`COOKIE_SECURE=true`） | `__Host-wm_session` |
+| 名称（开发，`cookie_secure=false`） | `wm_session` |
+| 名称（生产，`cookie_secure=true`） | `__Host-wm_session` |
 | `HttpOnly` | ✅ **是**（核心收益：XSS 读不到，也就无法把令牌外带） |
 | `Secure` | 生产 ✅；开发（`http://localhost`）关闭 |
 | `SameSite` | `Lax` |
@@ -568,14 +599,20 @@ T1 只完成"**量出来 + 定下值**"，**没有**落地配置字段与信号�
 
 > `__Host-` 前缀强制 `Secure` + `Path=/` + 无 `Domain`，浏览器会拒绝不合规的同名 Cookie —— 这是防"子域种 Cookie 覆盖"的低成本加固。开发环境因走 http，使用普通名 `wm_session`。
 
-**Cookie 名的读取规则（→ T7 必须实现）**
+> **属性来源（2026-10-26 裁决 D24）**：`HttpOnly=true` / `Path=/` / `SameSite=Lax` / 不设 `Domain` / 不设 `Expires` 是**固定值**，只写在一个 Cookie 工具函数里；`Secure` 与名字来自 `cookie_secure`；`Max-Age` 来自 `min(7 天, absolute_expires_at - now)`（§7.2）。**路由层不得自行拼 `Set-Cookie` 字符串** —— 拼一次就可能漏掉 `HttpOnly`、或把 `Max-Age` 写成与 §7.2 不一致的值。
 
-运行时**只认当前环境对应的那一个名字**，由 `COOKIE_NAME_PREFIX` 决定：
+**Cookie 名的派生规则（→ T4 写、T7 读，必须调用同一个函数）**
 
-| `COOKIE_SECURE` | 只读这个名字 | 只写这个名字 |
-|---|---|---|
-| `false`（开发，`http://localhost`） | `wm_session` | `wm_session` |
-| `true`（生产，HTTPS） | `__Host-wm_session` | `__Host-wm_session` |
+运行时**只认当前环境对应的那一个名字**，由**唯一一个**配置项 `cookie_secure`（环境变量 `COOKIE_SECURE`）派生：
+
+| `cookie_secure` | 名字（读与写都用它） |
+|---|---|
+| `False`（开发，`http://localhost`） | `wm_session` |
+| `True`（生产，HTTPS） | `__Host-wm_session` |
+
+**刻意不再单独配"名字前缀"**（2026-10-26 裁决 D24）：v1 设想的 `COOKIE_NAME_PREFIX` 已废弃。名字与 `Secure` 是两个必须始终一致的事实，配成两个字段就会出现 `__Host-` + `Secure=False` 这种**浏览器直接拒绝**的组合，而失败现象是"登录看起来成功、下一个请求又 401"——极难定位。派生一个属性即可让这对事实**无法不一致**。
+
+**生产守卫（D24）**：`app_env=production` 且 `cookie_secure=False` → `Settings` 构造期抛 `ValueError`，与现有 `_guard_development_identity`（生产禁用开发身份）同款写法。**不允许只打警告**：警告在生产日志里等于没发生。
 
 **不得同时接受两个名字。** 若生产环境也读无前缀的 `wm_session`，攻击者控制的子域（如 `blog.example.com`）就能用 `Domain=example.com; name=wm_session` 种一个同名 Cookie 覆盖它，服务端照收 —— `__Host-` 前缀的全部收益当场归零。`__Host-` 之所以有效，正是因为浏览器**拒绝**任何带 `Domain` 的同名 Cookie；"两个名字都认"等于把这扇门重新打开，属于把加固措施自我抵消。
 
@@ -597,7 +634,7 @@ T1 只完成"**量出来 + 定下值**"，**没有**落地配置字段与信号�
 
 > **CORS 配好了只说明"别的源读不到响应"，不说明"别的源发不出请求"** —— 这一点单独在 §9.7 展开，因为它是本项目最容易误判的地方。
 
-> **现状偏差（→ 必须由 T8 处理）**：`apps/api/app/main.py` 目前是 `allow_origins=settings.cors_origin_list` + `allow_credentials=True` + **`allow_headers=["*"]`**。`allow_headers` 用 `*` 时，带凭据的预检会把请求方声明的任意头原样放行，于是"哪些头允许跨源"这条约束形同不存在——将来任何人加一个敏感头（比如某种内部调试头）都自动可跨源发送，而没人会注意到。T8 必须把 `allow_headers` 收敛为显式列表（至少含 `Content-Type` 与 `X-CSRF-Token`），**移除 `["*"]`**；`allow_credentials=True` 保留，但它不能与任何 `*` 形式的通配并存。**本轮不改代码，仅记录为 T8 的强制产出。**
+> **现状偏差（→ 必须由 T8a 处理）**：`apps/api/app/main.py` 目前是 `allow_origins=settings.cors_origin_list` + `allow_credentials=True` + **`allow_headers=["*"]`**。`allow_headers` 用 `*` 时，带凭据的预检会把请求方声明的任意头原样放行，于是"哪些头允许跨源"这条约束形同不存在——将来任何人加一个敏感头（比如某种内部调试头）都自动可跨源发送，而没人会注意到。T8a 必须把 `allow_headers` 收敛为显式列表（至少含 `Content-Type` 与 `X-CSRF-Token`），**移除 `["*"]`**；`allow_credentials=True` 保留，但它不能与任何 `*` 形式的通配并存。**本轮不改代码，仅记录为 T8a 的强制产出。**
 
 ### 9.3 CSRF：`Origin` 校验 + 会话绑定令牌（v2 重写）
 
@@ -650,7 +687,7 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 | 1 | **如何生成** | 上节公式。`nonce` 每次新取，**不复用**；同一个会话可以有无限多个有效令牌 |
 | 2 | **如何与会话绑定** | 以 `sessions.token_hash` 为 HMAC 密钥。服务端用的 key 来自数据库校验通过的那一行，**绝不取请求里任何自报字段** |
 | 3 | **未登录时的登录/注册如何保护** | **不要求 CSRF 令牌**，改由 `Origin` 严格校验 + 强制 `Content-Type: application/json`（触发预检）来保护。理由与反例见 §9.5 —— 给匿名接口发"谁都能领"的令牌是安全表演 |
-| 4 | **登录成功后如何建立新状态** | 登录/注册的 200/201 响应体**直接带上新会话的 `csrf_token`**（省一次往返，也避免"前端先写请求后取令牌"的竞态）。前端同时丢弃旧令牌（旧令牌属于旧会话/匿名状态，本来就验不过） |
+| 4 | **登录成功后如何建立新状态** | 登录/注册的 200/201 响应体**直接带上新会话的 `csrf_token`**（省一次往返，也避免"前端先写请求后取令牌"的竞态）。**该字段自 T8a 起才存在**（D21）：T4 阶段没有任何端点校验令牌，故 T4 的响应只有 `{ user }`；T8a 补字段时**不得改变其余结构**。前端同时丢弃旧令牌（旧令牌属于旧会话/匿名状态，本来就验不过） |
 | 5 | **退出/撤销/过期如何失效** | 令牌无存储，失效靠"会话先失效"：退出 → 会话 `revoked_at` 有值 → 后续请求 401；改密踢其他会话 → 那些会话 401；空闲/绝对过期 → 401。前端在退出成功回调里清空内存中的令牌 |
 | 6 | **如何防止跨用户/跨会话复用** | 见下节对照表 |
 
@@ -701,6 +738,17 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 | `/items` 系列读操作 | GET | ❌ 不要求 | ❌ | ✅ | 同上 |
 | `/health` | GET | ❌ | ❌ | ❌ | 运维探针，不含用户数据 |
 
+**阶段挂载（2026-10-26 裁决 D25/D26）**
+
+| 阶段 | 本矩阵落到哪一步 | 说明 |
+|---|---|---|
+| **T4** | 只对 `POST /auth/register`、`POST /auth/login` 施加**最小 `Origin` 校验** | 缺失 `Origin` 或不在 `settings.cors_origin_list` → **403 `origin_not_allowed`**；白名单来源与 §9.2 的 CORS 配置**同源**，不得另建一份。**不允许**出现"T4 到 T8a 之间的写操作无保护窗口"（D25） |
+| **T8a** | 抽取通用 `require_origin` / `require_csrf`，按本矩阵**全量挂载**（含 `items` 写操作） | 抽取时**行为、错误码、白名单规则必须与 T4 的最小实现逐字一致**；`GET /auth/csrf` 也在 T8a 落地 |
+| **T7** | `GET /auth/me`、`GET /auth/sessions` | 只读，不需要 CSRF，但**需要会话**（§16.2） |
+| **T8b** | `POST /auth/logout`、`DELETE /auth/sessions/{id}`、`POST /auth/password` | 写操作，按本矩阵要求 `Origin`（有会话时还要 `X-CSRF-Token`） |
+
+> **T4 的最小实现不是"临时方案"**：它就是 T8a 通用实现的第一版，T8a 只做**抽取与扩展**，不做行为修改。任何"先在 T4 放宽、等 T8a 再收紧"的做法都属于留下真空窗，禁止。
+
 **三条通用规则（写在依赖里，不在每个路由里重复判断）**
 
 1. **写方法（除 `GET`/`HEAD`/`OPTIONS`）一律要求 `Origin`，缺失即 403。** 不存在"没有 `Origin` 就放行"的分支。
@@ -746,7 +794,7 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 | 约定 | 说明 |
 |---|---|
 | 存储位置 | **内存变量**（模块级），不放 `localStorage` / `sessionStorage`：两者都会把令牌持久化到磁盘并跨标签页共享，XSS 之外还多一个"本机取证"的面 |
-| 取令牌时机 | ① 应用启动后首次需要写操作前；② 登录/注册成功后直接用响应体里的令牌；③ 收到 `csrf_token_expired`/`invalid` 时 |
+| 取令牌时机 | ① 应用启动后首次需要写操作前；② 登录/注册成功后直接用响应体里的令牌（**T8a 起响应体才有该字段**；此前只能走 ①）；③ 收到 `csrf_token_expired`/`invalid` 时 |
 | 失败重试 | 收到 403 且 `code in (csrf_token_missing, csrf_token_invalid, csrf_token_expired)` → **最多重取一次令牌并重试一次原请求**，仍失败则上报用户。**禁止无限重试**（会变成自我 DoS） |
 | 多标签页 | 各标签页独立取令牌，互不影响（令牌无状态，多个并存有效） |
 | 并发写 | 同一标签页内的并发写共用同一令牌即可，无需串行化 |
@@ -772,6 +820,10 @@ token    = b64u(nonce) + "." + b64u(ts) + "." + b64u(mac)      # ≈52 字符
 
 **实现要点**：`AppError` → `{code, message, details, request_id}` 的响应结构已经统一（`app/core/errors.py`），新增错误类直接继承即可。**唯一的例外是 `headers`**：401 需要同时下发清除 Cookie 的 `Set-Cookie`，因此 `AppError` 已增加可选 `headers` 字段、异常处理器透传（v3 修正，见 §17 与 §10.5）。**新增的 `invalid_credentials` 必须写成与 `authentication_required` 结构完全同形**，避免"响应形状不同"成为侧信道。
 
+**T4 阶段如何承载这两个码（2026-10-26 裁决 D22）**：T4 **不新增错误类**，直接用 `AppError(message, code=..., status_code=...)` —— 构造器支持实例级覆盖 `code` / `status_code` / `headers`，异常处理器只补 `request_id` 并透传 `headers`，因此响应形状与本表逐字段一致。T5 再把它们抽成 `InvalidCredentials` / `EmailTaken`，**抽类时 `code` / 状态码 / `message` 必须逐字不变**，否则 §10.5 的 A2/A3 断言与前端映射会静默漂移。
+
+**禁止复用 `AuthenticationRequired` 表达登录失败**：它是"会话失效"语义（§13.3，四种成因同形），且按 §7.2 需附清除 Cookie 的 `Set-Cookie`。两者混用会让"没登录"与"密码错"在日志与前端分支上同时失真。
+
 ### 10.1 三个 403/401 的取舍：为什么 CSRF 错误可以"说得清楚"
 
 `Origin` / CSRF 错误可以给出具体原因，因为它们**与账号是否存在无关**。反过来，凡是"原因"能反推出账号信息的（登录失败、找回密码、注册冲突），才必须统一或接受已知泄漏。这条界线比"所有错误都模糊化"更实用：前端需要区分"重取令牌"与"回登录页"，模糊化只会让用户卡住。
@@ -782,9 +834,9 @@ FastAPI 默认的 `RequestValidationError` 会把**出错字段的原值**放进
 
 | 要求 | 做法 |
 |---|---|
-| 认证相关路由注册专用校验异常处理器 | 复制标准结构，但**删除 `input` 与 `ctx`**，只保留 `loc` / `type` / `msg` |
-| `details` 里不出现任何请求值 | 用白名单构造：只输出字段名与"为什么不合法"（如 `min_length`） |
-| 断言测试 | 发送 `{"password": "short"}` → 422，断言响应全文**不包含** `short` |
+| ~~认证相关路由注册专用校验异常处理器~~ | **已由全局处理器满足（2026-10-26 实测 + 裁决 D22）**：`app/core/errors.py::_validation_error_handler` 只输出 `loc` / `msg` / `type`，**不含 `input`、不含 `ctx`**。因此 T4 **不再新增**专用处理器 —— 重复造一个只会带来"两处结构将来不一致"的风险 |
+| `details` 里不出现任何请求值 | 沿用全局实现的白名单：只输出字段名与"为什么不合法"（如 `min_length`）；新增的业务 422（如 `PasswordPolicyError`）只在 `details` 放 `reason` 与静态策略值 |
+| 断言测试（**T4 的验收项**） | 发送 `{"password": "short"}` → 422，断言响应全文**不包含** `short`；同时断言 `set(error) == {code, message, details, request_id}` |
 
 ### 10.3 "响应时间防枚举"的可测试表述（v2 修正）
 
@@ -894,6 +946,8 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 
 **明确不做的**：不做"失败 N 次永久锁定账号" —— 那会变成攻击者用来锁死他人账号的武器（DoS 转向用户）。也不做"按 IP 封禁"，理由相同（NAT / 运营商级 NAT 下会误伤整片用户）。
 
+> **阶段归属**：T6 只提供 `RateLimiter` 协议 + `MemoryRateLimiter` + `Depends` 注入，并挂到 **T4 已存在的两个端点**（`register` / `login`）上；`/auth/csrf` 的 60 次/小时在 **T8a 端点落地时**再挂 —— 现在还没有这个端点，给它写限流测试等于测一个不存在的路由。
+
 ### 11.4 限流必须有的测试（否则等于没做）
 
 | 用例 | 断言 |
@@ -906,6 +960,8 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 | 登录成功 | 清零该账号的失败计数（否则"改对密码后仍被退避"） |
 | 429 是否泄漏账号存在性 | 未注册邮箱同样会触发 429（按 IP 维度），不因账号不存在而豁免 |
 | 多 worker 行为 | **不做断言**，但在测试注释与文档里标注"本测试仅对单 worker 有效" |
+
+**"登录成功清零"这条的落地（2026-10-27 复核）**：本条与 §11.2 的 `reset(key)` 协议注释是**同一个口径**（成功即清零），实现按此对齐 —— `routes/auth.py` 的 `login` 在 `auth_service.login()` 返回后调用 `attempt.reset()`，用例 `tests/test_rate_limit_api.py::test_successful_login_clears_the_failure_count` 锁死它（断言"成功后再错一次是 401 而不是 429"，并直接读 `consecutive_failures == 0`）。⚠️ Round 21 的任务说明曾写"不清零"，与本节冲突；**以本节为准**，Round 22 更正实现。
 
 **仍然存在的风险**：攻击者用大量分布式 IP（僵尸网络）时，按 IP 的限流失效；按账号的退避仍有效。这是本项目能接受的上限（无 CAPTCHA、无设备指纹，均超出 Phase 3 范围）。
 
@@ -925,7 +981,24 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 | 开发身份生效 | 沿用现有 `WARNING` 日志 | — |
 | 删号（将来） | `event=user.deleted`, `user.public_id`, 级联删除的行数 | 邮箱、密码哈希 |
 
+**落地（2026-10-28，T9）** —— 六个事件与实现的对应关系，全部集中在 `apps/api/app/core/audit.py`（logger 名 `app.audit`）：
+
+| 事件 | 实现函数 | 生产者 | 备注 |
+|---|---|---|---|
+| `auth.login.success` | `login_succeeded()` | `auth_service.login()` | `user_agent` 先经 `safe_text()`（去控制字符 + 截 255，D18）再入日志 |
+| `auth.login.failure` | `login_failed()` / `login_rate_limited()` | `auth_service.login()` 的两条失败路径；`deps.guard_login_attempt()` 的 429 分支 | `reason` 用 `LOGIN_FAILURE_REASONS` 白名单校验，写错直接抛 `ValueError`；`rate_limited` 必须由**依赖**记（路由不会被执行） |
+| `auth.logout` | `logged_out()` | `auth_service.logout()` | **仅当 `rowcount == 1`** 才记：幂等退出没有状态变更，记了会让退出次数多于会话数 |
+| `auth.session.revoked` | `session_revoked()` | `auth_service.revoke_session()`；`change_password()` 的批量撤销 | 单条记 `session_id`；批量只拿得到条数（`revoke_others` 不回 id），因此记 `count` 而**不伪造** `session_id` |
+| `auth.password.changed` | `password_changed()` | `auth_service.change_password()` | 只记 `public_id` + 撤销条数 |
+| `user.deleted` | `user_deleted()` | **无**（Phase 3 没有 `/auth/delete-account`，§19） | 函数按 §12 表格落位并有形状测试，但**不假装已被某个端点触发** |
+
+**没有发明的两个事件**：① 注册（`auth.register.success`）—— 表里没有，且注册后紧跟自动登录，已由 `auth.login.success` 覆盖，因此仍是普通业务日志 `account registered: user_public_id=…`；② 改密被拒（`reason=bad_current_password`）—— 表里没有，仍是 `logger.warning`，且不含任何凭据。
+
+**结构性保证**：`test_audit_helpers_cannot_accept_raw_credentials` 用 `get_type_hints` 断言这 9 个函数的签名里**没有** `password` / `token` / `raw_token` / `secret_hash` 这类参数 —— 收不了的参数写不进日志，这比"记得别写"可靠。
+
 **中间件要求**：请求日志必须显式排除 `cookie` / `set-cookie` / `authorization` / **`x-csrf-token`** 四个头。Phase 2.7 已实测应用日志会把 DSN 密码段掩码成 `***`，这条纪律要延续到请求头。
+
+> **落地（2026-10-28）**：`core/middleware.py` 的访问日志**只记**方法 / 路径 / 状态码 / 耗时 —— **不记请求头、不记请求体、不记查询串**。这不是"暂时没写"：`test_access_log_never_contains_sensitive_header_values` 会发一个带齐四个头（加一个自定义头作对照）的请求，断言四个值一个都没进日志、同时访问日志确实写了这次请求（阳性对照）—— 也就是说，"顺手把 headers 打出来方便排障"这种退化会被 CI 直接拦下。
 
 ### 12.1 禁止进入日志 / 错误响应 / 审计事件的清单（复审问题 6）
 
@@ -939,6 +1012,30 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 | 密码哈希 | PHC 串 | 可离线爆破（虽是慢哈希，但没必要给） |
 
 **统一做法**：日志与错误都过同一个 `redact()`；`redact()` 的单元测试用**真实的字段名与真实长度的假值**断言输出中不出现这些子串。测试里用 `caplog` 全量抓取，断言 `assert "wm_" not in text` 之类**基于值**的检查（而不是"检查代码里有没有 print"）。
+
+**落地（2026-10-28，T9）** —— `apps/api/app/core/redact.py` 是**唯一**的规则表，三层防线：
+
+| 层 | 位置 | 覆盖什么 | 测什么 |
+|---|---|---|---|
+| ① 源头不写 | `app/core/audit.py` 的函数签名 | 根本收不到凭据（见 §12 的"结构性保证"） | `caplog` 看到的是**未脱敏**的 record，因此这层测的是真行为 |
+| ② 出站过滤 | `RedactionFilter`（挂在 `setup_logging` 的 handler 上） | `record.msg` / `args` / `extra_fields` 全过一遍 `redact_text` | `test_redact.py` 直接调过滤器断言改写结果 |
+| ③ 键名屏蔽 | `redact_value(key, value)` | 键名命中四个头 → 整个值变 `<redacted>`（值本身"不像"令牌也不放过） | `test_sensitive_header_names_mask_the_whole_value` |
+
+四类形态与处置：
+
+| 类别 | 形态判据 | 处置 |
+|---|---|---|
+| 四个头 | 键名（`cookie` / `set-cookie` / `authorization` / `x-csrf-token`） | 整个值 → `<redacted>` |
+| 会话令牌 | **恰好** 43 个 base64url 字符，且两侧不得再接同类字符 | → `<token>` |
+| 邮箱 | `local@domain.tld`（比 `validate_email_shape()` 宽，宁可多杀） | → `<email:fp=前 8 位哈希>` |
+| PHC 串 | `$argon2id$v=…$m=…,t=…,p=…$salt$hash` | → `<phc>` |
+
+**两条容易写错的细节**（都有用例锁）：
+- **顺序**：PHC 必须先于令牌。反过来会让 43 字符规则把 PHC 切成 `<token>` + 一截残渣，而残渣里带着精确的 `m=65536,t=3,p=4` —— 足以让人按同一套参数离线爆破。
+- **邮箱正则刻意不含 `/` 与 `:`**：RFC 5322 的 atext 含 `/`，但放进来会让 `https://x.test/user@example.com` 整体被当成邮箱吃掉协议与主机名，日志里只剩 `https:<email:fp=…>` —— 安全上无害，排障时却丢了唯一有用的部分。
+- **过滤器覆盖不到异常堆栈**（`exc_info` 在过滤器之后才渲染）。这不构成已知泄漏面（本项目不把凭据放进异常消息，`IssuedSession` / `AuthIdentity` 的 `repr` 也从源头排除了），所以第 ① 层才是真正的保证 —— 这一点写在 `redact.py` 的 docstring 里，不假装"过滤器兜住一切"。
+
+**阶段归属**：`redact()` 统一入口与结构化事件属 **T9**；**T4 只承担最小纪律** —— 不把密码、原始令牌、`csrf_token`、邮箱、PHC 串写进日志与错误响应（§12.1 的清单对 T4 全部适用），且登录失败只记 `reason` 与邮箱哈希前 8 位。**不得**以"审计还没做"为由在 T4 里临时拼日志字段。
 
 ### 12.2 账号删除、会话级联与日志保留（复审问题 III.4）
 
@@ -955,6 +1052,25 @@ RedisRateLimiter    ← 将来：只换依赖注入的一行，路由与服务�
 **因此必须承认**：删号 ≠ "所有痕迹消失"。可承诺的是"**业务数据与凭据立即物理删除；日志中的伪匿名标识按保留期（建议 30 天）自然滚掉**"。这个表述要写进用户可见的说明，不要写成"彻底删除所有数据"。
 
 > 本阶段**不实现**删号接口（§19），此处只定语义。将来实现时必须同时做到：① 单事务级联；② 删除前撤销所有会话；③ 记录 `user.deleted` 事件但**不含**邮箱。
+
+### 12.3 401 / 403 的成因：只进日志，响应保持统一（2026-10-28 T9 新增）
+
+§10 要求 401 的四种成因**完全同形**，403 的三个 CSRF 码**可以区分**。这条在 T9 之前只有前半句落地：响应确实同形，但日志里也没有成因，排障只能猜。T9 把它补成"**响应不变，日志可辨**"。
+
+| HTTP | 日志事件 | `reason` 取值 | 记录位置 |
+|---|---|---|---|
+| 401 | `auth.session.rejected` | `unknown`（格式不对 / 查不到）、`revoked`、`absolute_expired`、`idle_expired`、`not_rejected`（**判据不一致的警报**，出现在这里即有 bug） | `identity._context_from_session()`，经 `session_service.describe_rejection()` 得出 |
+| 401 | `auth.context.missing` | `no_cookie`（无 Cookie 且不允许开发身份）、`user_missing` | `identity.resolve_user_context()` |
+| 403 | `http.origin.rejected` | `missing`、`not_in_whitelist` | `deps.require_origin()` |
+| 403 | `http.csrf.rejected` | `missing`、`invalid`、`expired` | `deps._verify_csrf_if_session()`（捕获三个异常后**原样重抛**） |
+| 429 | `auth.login.failure` | `rate_limited` | `deps.guard_login_attempt()` |
+
+**三条实现约束**：
+1. **`describe_rejection` 是失败路径上的第二条查询**。`resolve` 的四个判据全在 SQL 里，`None` 表达不出是哪一条；改 `resolve` 的返回值会动 T3 已定稿的构件级契约，因此改为在**已经要返回 401** 的路径上多一次按唯一索引的点查询（由 T6 的限流兜住开销），成功路径一次都不付。
+2. **两份判据必须互为补集**：`resolve` 用 `> now()`，`describe_rejection` 用 `<= now()`。方向或常量任一处改错，都不会让任何行为测试红掉，只会**让日志说谎** —— 由 `test_describe_rejection_agrees_with_resolve` 对四种构造状态逐一验证"resolve 拒绝 ⟺ 成因不是 `not_rejected`"。
+3. **响应体一个字段都不改**。成因只出现在 `app.audit` 流；`test_401_cause_is_logged_but_response_stays_uniform` 同时断言"日志里有 `reason=revoked`"与"响应仍是 `authentication_required` / 固定 `message` / `details=null`"。
+
+`Origin` 的**值**刻意不进日志（客户端可控，写进去等于给日志注入开口子），只记分类。
 
 ---
 
@@ -1048,16 +1164,43 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 
 | 方法 | 路径 | 认证 | `Origin` | CSRF 令牌 | 说明 |
 |---|---|---|---|---|---|
-| `POST` | `/api/v1/auth/register` | 否 | ✅ | ❌（§9.5） | 建 `users` + `auth_identities`，**自动登录**（D5）；冲突 → `409 email_taken`（D3）；5 次/小时/IP；**响应体含会话绑定的 `csrf_token`** |
-| `POST` | `/api/v1/auth/login` | 否 | ✅ | ❌（§9.5） | 统一 401；**响应体含 `csrf_token`**；10 次/分/IP + 账号退避 |
+| `POST` | `/api/v1/auth/register` | 否 | ✅ | ❌（§9.5） | 建 `users` + `auth_identities` + `sessions`（**同一事务**，D23），**自动登录**（D5）；请求可带 `display_name`（≤64，空串归一 `null`，D27）；冲突 → `409 email_taken`（D3）；5 次/小时/IP（T6）；响应 `201 { user: {public_id, display_name} }`，**`csrf_token` 自 T8a 起加入**（D21） |
+| `POST` | `/api/v1/auth/login` | 否 | ✅ | ❌（§9.5） | 统一 `401 invalid_credentials`；响应 `200 { user }`，**`csrf_token` 自 T8a 起加入**（D21）；10 次/分/IP + 账号退避（T6） |
 | `GET` | `/api/v1/auth/csrf` | 是 | — | — | 返回 `{csrf_token, expires_in}`；`no-store`；60 次/小时/会话 |
 | `POST` | `/api/v1/auth/logout` | 可选 | ✅ | 有会话时 ✅ | 撤销当前会话 + 清 Cookie。**幂等**：无有效会话也返回 204 |
-| `GET` | `/api/v1/auth/me` | 是 | — | — | `public_id` / `display_name` / 邮箱（脱敏显示可选） |
-| `GET` | `/api/v1/auth/sessions` | 是 | — | — | 本人活跃会话（`id` / `issued_at` / `last_seen_at` / `user_agent`） |
-| `DELETE` | `/api/v1/auth/sessions/{id}` | 是 | ✅ | ✅ | 只能撤自己的，别人的 → 404（不 403，避免泄漏 id 存在性） |
-| `POST` | `/api/v1/auth/password` | 是 | ✅ | ✅ | 改密（需当前密码）→ 撤销其他会话，当前会话保留 |
+| `GET` | `/api/v1/auth/me` | 是 | — | — | `{public_id, display_name, email}`；**邮箱为完整值、不脱敏**（2026-10-26 裁决 B-5：本人看自己，脱敏只对"给别人看"有意义）；开发身份无注册记录 → `email=null` |
+| `GET` | `/api/v1/auth/sessions` | 是 | — | — | 本人活跃会话（`id` / `issued_at` / `last_seen_at` / `user_agent` / `current`）；排序、上限与"活跃"判据见下方"已裁决"表 |
+| `DELETE` | `/api/v1/auth/sessions/{id}` | 是 | ✅ | ✅ | 只能撤自己的，别人的 → 404（不 403，避免泄漏 id 存在性）；撤销原因记 `logout`（2026-10-27 裁决，见 §6.3 末段） |
+| `POST` | `/api/v1/auth/password` | 是 | ✅ | ✅ | 改密（需当前密码）→ 撤销其他会话，当前会话保留。**响应 `200 {revoked_sessions: N}`**（§13 U11 要求"需在响应里明确告知"；204 无法告知，故用响应体） |
 
 > 完整的"哪个接口要什么"以 §9.6 的矩阵为准，本表只是索引；两处若冲突，以 §9.6 为准并修正本表。
+
+**阶段归属（2026-10-26 裁决 D21/D26 —— 与 §15 的任务表必须一致）**
+
+| 端点 | 阶段 | 备注 |
+|---|---|---|
+| `POST /auth/register`、`POST /auth/login` | **T4** | 含最小 `Origin` 校验（D25）；响应不含 `csrf_token` |
+| `GET /auth/me`、`GET /auth/sessions` | **T7** | 只读、无需 CSRF；`GET /auth/sessions` 需要新增会话列表查询能力（T3 没有，**T7 已新增 `list_active_sessions`**，见 §15 的 T7 行） |
+| `GET /auth/csrf` | **T8a** | 需要会话 + 令牌函数，两者都不在 T4 |
+| `POST /auth/logout`、`DELETE /auth/sessions/{id}`、`POST /auth/password` | **T8b** | 写操作，按 §9.6 要求 `Origin`（有会话时还要 `X-CSRF-Token`） |
+
+> **`GET /auth/sessions` 与 `DELETE /auth/sessions/{id}` 分属两个阶段**：前者只读、后者是写操作，不要合并成一个任务。**T4 的端点范围到此为止** —— 上面"不负责"的四个端点归后续阶段，不得以"反正都在 auth.py 里"为由提前实现。
+
+**`GET /auth/sessions` 的四项与 `GET /auth/me` 的邮箱口径（2026-10-26 已裁决，T7 按此实现）**
+
+上表此前只定了"返回什么字段"，下列四项标为"待人工决定"。2026-10-26 已逐项裁决（编号沿用 T7 开工前的 B-1～B-5，见 `docs/reports/2026-10-26-phase3-t7-identity-and-sessions.md` 与 `docs/reports/2026-10-27-phase3-t7-acceptance-audit.md`）：
+
+| 原未定项 | 裁决 | 实现要点 |
+|---|---|---|
+| 排序规则与是否分页/上限 | **B-1**：`ORDER BY last_seen_at DESC, id DESC` + `LIMIT 50`，不做分页，超额静默截断（不返回 `truncated` 标志） | `id` 是 tie-breaker，不是可选：同一秒内的多次续期会让 `last_seen_at` 完全相同，只按它排序时 PG 顺序不稳定，列表会"自己跳"。`(last_seen_at, id)` 也正好是将来 keyset 分页的游标 |
+| "活跃"的确切判据 | **B-2**：与鉴权**同一口径** —— `revoked_at IS NULL` **且** `absolute_expires_at > now()` **且** `last_seen_at > now() - 7d`；由 `session_service._active_session_predicates()` 提供**唯一一份**定义，`resolve` 与列表共用 | 只查 `revoked_at IS NULL` 会把"其实已过期、只是还没被 `purge_expired` 删掉"的行列出来，用户会看到 3 个活跃设备、其中 2 个一用就 401 |
+| 是否包含当前会话的标记 | **B-3**：返回 `current: bool`，**由服务端计算**（服务层收 `current_session_id` 参数，路由从 `ctx.session_id` 传入） | 客户端读不到 `HttpOnly` Cookie，无法自己判断；没有这个标记，"别删错设备"这个 UX 无法实现 |
+| 是否返回 `revoked_reason` | **B-4**：**不返回** | ① 按 B-2 判据列表里所有行 `revoked_at IS NULL`，该字段恒为 `NULL`；② 将来若放宽判据，它会告诉一个已控制会话的攻击者"管理员刚做了什么" —— 反向信息泄漏。需要这个信息时另开"登录历史"端点，独立授权 |
+| （本轮补问）`/auth/me` 是否返回邮箱 | **B-5**：返回**完整**邮箱 | 本人看自己不需要脱敏；担心日志/截屏带出应靠 §12.1 的日志过滤，而不是对本人打码 |
+
+**已知取舍（B-3 的连带）**：`sessions.id` 是自增 `BigInteger`，暴露它等于泄漏"该用户累计签发过多少会话"（≈ 注册时长 × 登录频率）。要彻底消除需给 `sessions` 加 `public_id` 列 —— **需要迁移，本阶段不做**；`DELETE /auth/sessions/{id}` 本来就必须暴露该 id，且只能枚举自己的、越权一律 404。
+
+**两个只读端点共同要求**：`Cache-Control: no-store`（§9.5）；`user_agent` 是客户端完全可控的字符串，服务端只做 255 字符截断（D18），**前端渲染前必须转义**。
 
 **不新增的**：`/auth/forgot-password`、`/auth/reset-password`、`/auth/verify-email` —— 都需要邮件通道，当前没有。**也没有** `/auth/delete-account`（§19）。
 
@@ -1071,18 +1214,31 @@ v1 的测试矩阵第一行写的是「无 Cookie 调 `/items` → 全部 401」
 |---|---|---|---|
 | T1 | 依赖与密码哈希工具 | `argon2-cffi`；`app/core/security.py`：`hash_password` / `verify_password` / `needs_rehash` / `dummy_verify`；**实测单次耗时 + 并发峰值内存**，据此定参并**定下** `AUTH_HASH_CONCURRENCY`（§8.1，实测见 §8.2）；`normalize_email()` / `validate_email_shape()`（规则口径见 §6.4.1）。**配置字段与并发信号量不在 T1，移到 T5**（§8.3，决策 D11） | — |
 | T2 | 数据模型 | **2026-10-26 已完成**（revision `af37d9912ee1`，`down_revision=6efff137cb6c`）：`apps/api/app/models/auth_identity.py`（`AuthIdentity`）、`apps/api/app/models/auth_session.py`（`Session`，表 `sessions`）+ 一次迁移建两表（`revoked_reason` 六个取值、`UNIQUE(provider,subject)`、`UNIQUE(token_hash)`、`ck_sessions_revocation_fields_consistent`；含 `upgrade`/`downgrade`）；`upgrade → downgrade -1 → upgrade` 往返与 `alembic check` 均通过；新增 34 项测试（模型契约 14 + 数据库行为 20）。**未做真实双连接并发测试**（D16） | T1 |
-| T3 | 会话服务 | **2026-10-26 已完成**：`apps/api/app/services/session_service.py` 的 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` + `tests/test_session_service.py`（58 项）+ 改造后的 `tests/test_session_renewal.py`（6 项，合计 64）。令牌 `secrets.token_bytes(32)` → base64url 43 字符；摘要 `SHA-256(传输形态的字符串)`；四判据与时间比较**全部在 SQL 里**、用数据库 `now()`；五个函数**都不 commit**（D17）。⚠️ **`renew` 包装函数本轮未写**（本轮范围明确排除续期接线）：`renew_last_seen` 已在 `app/services/session_renewal.py` 落地且全绿，由 **T7** 直接调用，不再包一层，勾选状态见 §15.1 | T2 |
-| T4 | 认证路由 | `app/api/v1/routes/auth.py` + schemas（`extra="forbid"`，认证路由专用 422 处理器去掉 `input`）+ **`GET /auth/csrf`**；登录/注册响应体带 `csrf_token` | T3 |
-| T5 | 统一错误与防枚举 | `InvalidCredentials` / `EmailTaken`（捕获 `IntegrityError` 转 409，整事务回滚）/ `OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化；**`Settings.auth_hash_concurrency`（默认 4，范围 1–4，启动期校验）+ 密码哈希并发信号量**（§8.3，决策 D11：两者必须同时落地，不得只加配置不接线） | T4 |
-| T6 | 限流 | `RateLimiter` 协议 + `MemoryRateLimiter`（滑动窗口 + 退避，**时钟注入**）+ `Depends` 注入 + key 构造集中 | T4 |
-| T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名按 `COOKIE_NAME_PREFIX` **只认当前环境一个**（§9.1，生产不读无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`，会话分支用 `origin=UserOrigin.authenticated`；**进程级 `auth_mode` 保持两值**（`session` 不是进程级事实，它是单请求的身份来源），请求级来源记入 `UserContext.origin`（T7 起出现 `authenticated`），审计日志输出 `identity_source`；**续期必须调用 `session_renewal.renew_last_seen`**（§15.1） | T3, T4 |
-| T8 | CSRF 令牌与来源校验 | 令牌生成/校验纯函数（HMAC，key = `token_hash`）；`require_origin` 依赖；`require_csrf` 依赖；按 §9.6 矩阵挂载；**CORS 收敛（强制项）**：把 `apps/api/app/main.py` 的 `allow_headers=["*"]` 改为显式列表（至少 `Content-Type`、`X-CSRF-Token`），`allow_credentials=True` 保留但不得与任何 `*` 通配并存；补 `Vary: Origin` 与 `no-store`（§9.2 现状偏差） | T3, T4 |
-| T9 | 审计与日志脱敏 | `redact()` 统一入口（四个头 + 令牌 + 邮箱）；结构化事件；聚合与 401/403 的成因区分只进日志 | T7 |
+| T3 | 会话服务 | **2026-10-26 已完成**（提交 `2990624`）：**签发、解析、撤销、撤销其它会话、过期清理**五件事 —— `apps/api/app/services/session_service.py` 的 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired`，配 `tests/test_session_service.py`（58 项）+ 改造后的 `tests/test_session_renewal.py`（6 项，合计 64）。令牌 `secrets.token_bytes(32)` → base64url 43 字符；摘要 `SHA-256(传输形态的字符串)`；四判据与时间比较**全部在 SQL 里**、用数据库 `now()`；五个函数**都不 commit**（D17）。**`session_service.renew` 包装函数不属于 T3**：按 **P-1 裁决（2026-10-26）移至 T7**，T3 既不补该函数，也不补"为转发而写"的测试（见 §15.1 与 D8） | T2 |
+| T4 | 注册与登录路由 | **范围（2026-10-26 裁决 D21/D26）：只做 `POST /auth/register`、`POST /auth/login`。** 产出：`app/api/v1/routes/auth.py`；`app/api/v1/schemas/auth.py`（`extra="forbid"`、邮箱 ≤254 粗筛、`display_name` ≤64 且空串归一 `null`）；`app/services/auth_service.py`（**用例级服务，拥有注册事务**：三表同事务、全部成功才 `commit`、失败或冲突先 `rollback`、**按约束名**判 `IntegrityError` → `409 email_taken`）；登录走 `dummy_verify` 等时路径；**最小 `Origin` 校验**（缺失/不在 `cors_origin_list` → 403 `origin_not_allowed`）。错误码用 `AppError` 内联（D22），不新增错误类；**422 不需要专用处理器**（全局已去 `input`），只加"不回显输入"断言。**不含**：`GET /auth/csrf`、响应体 `csrf_token`、CSRF 令牌校验、限流、哈希并发信号量、`renew` 接线 | T3 |
+| T5 | 统一错误与防枚举 | **把 T4 已内联的 `invalid_credentials` / `email_taken` 抽成 `InvalidCredentials` / `EmailTaken`，`code` / 状态码 / `message` 逐字保留（D22）**；`OriginNotAllowed` / `CsrfTokenMissing` / `CsrfTokenInvalid` / `CsrfTokenExpired` / `TooManyAttempts`；登录两条路径的 E1/E2 可测化（T4 已按"两条路径都走完、恰好一次 `verify_password`、不存在时 `dummy_verify`"实现**行为**，T5 只补 spy 断言）；§10.5 的 A1–A5 断言；**`Settings.auth_hash_concurrency`（默认 4，范围 1–4，启动期校验）+ 密码哈希并发信号量**（§8.3，决策 D11：两者必须同时落地，不得只加配置不接线）。⚠️ `IntegrityError → 409` 已在 T4 落地，T5 **不重复实现**，只做抽类与约束名判定的测试加固 | T4 |
+| T6 | 限流 | **✅ 已完成（2026-10-27，已实现、未提交）**：`apps/api/app/services/rate_limit.py`（`RateLimiter` 协议 + `MemoryRateLimiter`：滑动窗口 + 指数退避，**时钟可注入**，`threading.Lock` 而非协程锁）+ `app/api/deps.py` 的 `Depends` 注入（`enforce_global_ip_limit` / `enforce_register_ip_limit` / `guard_login_attempt` / `enforce_csrf_issue_limit`）+ `rate_limit_key()` **唯一** key 构造入口（邮箱先 SHA-256，计数表不留明文）。挂载点：`/api/v1` 整组 300/分钟/IP（`/health` 例外）、注册 5/小时/IP、登录 10/分钟/IP + 账号连续失败 5 次后 1s→2s→4s… 封顶 300s、15 分钟无失败清零（**登录成功亦清零**，§11.4 第 6 行）。新增 **26** 项测试（`tests/test_rate_limit.py` 15 + `tests/test_rate_limit_api.py` 11）。**边界：单实例、单 worker**（D12）—— 进程内计数，多 worker / 多实例**不共享**，不得声称多实例下限流有效。证据：`docs/reports/2026-10-27-phase3-t6-t8a-rate-limit-and-csrf.md` | T4 |
+| T7 | 身份接入 | **`resolve_user_context` 的签名必须改**：现为 `(session: Session)`，**拿不到 `Request`，因此读不到 Cookie**——不改签名这条任务无法实现。改为可访问 `Request`（如 `(request: Request, session: Session)`），由它取 `Cookie`；Cookie 名由 `cookie_secure` 派生（§9.1，生产只认 `__Host-wm_session`，**不读**无前缀名）；**先会话、后开发身份**（仅"无 Cookie"时回落）；`UserContext` 增可选 `session_id`，会话分支用 `origin=UserOrigin.authenticated`；**进程级 `auth_mode` 保持两值**（`session` 不是进程级事实，它是单请求的身份来源），请求级来源记入 `UserContext.origin`（T7 起出现 `authenticated`），审计日志输出 `identity_source`；**续期必须调用 `session_renewal.renew_last_seen`**（§15.1）。**P-1 裁决（2026-10-26）：`session_service.renew` 包装函数由 T3 移交 T7** —— T7 必须补上这个委托函数（**不得复制一套独立的条件更新与提交逻辑**），并逐项勾选 §15.1 的 T7 五项验收清单；**并落地两个只读端点** `GET /auth/me`、`GET /auth/sessions` —— 后者需要**新增会话列表能力**：T3 的 `session_service` **没有任何列表/查询多行的函数**（只有 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired`），T7 必须新增 `list_active_sessions(user_id)` 或经审查的等价实现，且**只返回本人、只返回未撤销**；字段集见 §14，**其余未定项**（排序 / 分页与上限 / "活跃"的确切判据 / 是否含 `revoked_reason`）见 §14 的**"已裁决"表**（2026-10-26 以 B-1～B-4 补齐）。**2026-10-27 状态：已实现、未提交** —— `resolve_user_context(request, session)` 会话优先、Cookie 名由 `cookie_secure` 派生且只认当前环境一个、`UserContext.session_id`、`renew` 纯委托、`GET /auth/me`、`GET /auth/sessions` 均已落地；`auth_mode` 仍两值；全量 **389 项通过**。**未 `commit`、未 `push`**；验收结论见 §20（**有条件接受，仍有专项测试缺口**） | T3, T4 |
+| T8a | CSRF 令牌与来源基础设施 | **✅ 已完成（2026-10-27，已实现、未提交）**。产出：`app/core/csrf.py`（HMAC-SHA256，key = 会话 `token_hash`，`b64u(nonce).b64u(ts).b64u(mac)`，TTL 12h，校验顺序＝结构→时效→`compare_digest`，`now` 可注入）；`app/api/deps.py` 的 `require_origin`（T4 那份的**逐字搬迁**，D25）与 `require_csrf`；`GET /auth/csrf`（需会话、`no-store`、60 次/小时/会话）；register/login 响应补 `csrf_token`（D21，其余结构不变）；**`/items` 三个写路由挂 `[require_origin, require_csrf]`**；`main.py` 的 `allow_headers=["*"]` → 显式五项（含 `Content-Type`、`X-CSRF-Token`），`allow_credentials=True` 保留、无任何 `*` 并存，`Vary: Origin` 实测存在。新增 **42** 项测试（`tests/test_csrf_token.py` 25 + `tests/test_csrf_api.py` 17）。**D25 的抽取零行为变化已证**：先只搬迁 `require_origin`、立刻全量 **389 passed 且 T4 测试一行未改**，之后才追加 `csrf_token` 字段。§19.2 的 `/items` 无保护窗口由此关闭。⚠️ 本任务是 T8 拆分出的**前半段**：只做基础设施与只读端点，不含受保护写端点 | T3, T4, T7 |
+| T8b | 受保护写端点 | **✅ 已完成（2026-10-27，已实现、未提交）**。产出：`POST /auth/logout`（撤当前会话 `reason='logout'` + 清 Cookie，**幂等 204**，`Origin` 强制、`X-CSRF-Token` 仅在有会话时必需）、`DELETE /auth/sessions/{id}`（撤自己的，他人/不存在/已撤销一律 **404**）、`POST /auth/password`（校验当前密码 → 更新 `secret_hash` → `revoke_others(keep_session_id=当前)` 保留当前会话，响应 `{revoked_sessions}`，§13 U11「需明确告知」）。事务全部由 `auth_service` 提交（D23），路由零 `commit`；Cookie 清除走 `app/api/cookies.py::delete_session_cookie` 唯一入口（`Max-Age=0`）。新增 **19** 项测试（`tests/test_auth_write_endpoints.py`）。**语义待复核**：`DELETE` 的撤销原因按本轮任务说明用 `admin`（`SESSION_DELETE_REASON`），而 §6.3 对 `admin` 的定义是"被管理员踢掉"，用户自删设备更贴切的值是 `logout` —— 一行可改，未擅自变更 | T7, T8a |
+| T9 | 审计与日志脱敏 | **✅ 已完成（2026-10-28，已实现、未提交）**：`app/core/redact.py`（**唯一**规则表：四个头按名整体屏蔽、43 字符 base64url 令牌、邮箱→哈希前 8 位、PHC 串；`RedactionFilter` 挂在 handler 上做**出站**过滤）、`app/core/audit.py`（`app.audit` logger：§12 的六个事件 + 五个成因事件，签名不收凭据）、`core/logging.py` 接线过滤器、`core/middleware.py` 明确"只记方法/路径/状态码/耗时"、`session_service.describe_rejection()`（401 成因，与 `resolve` 互为补集）、`deps.require_origin` / `_verify_csrf_if_session` / `guard_login_attempt` 记录 403/429 成因。新增 **36** 项测试（`tests/test_redact.py` 15 + `tests/test_audit_log.py` 19 + `tests/test_session_service.py` 2），**每条"无泄漏"断言都配阳性对照**。⚠️ 实际依赖是 **{T7, T8a}**：403 成因落在 T8a 引入的依赖里；`user.deleted` **无生产者**（Phase 3 无删号端点），只落位不假装被触发 | T7, T8a |
 | T10 | 测试 | 见 §16；含限流、CSRF、矩阵、脱敏四组 | 全部 |
 
-**顺序理由**：T1 先做是因为要先量出哈希的**耗时与并发内存**在目标机器上的实际值（机器的 CPU/内存决定参数），否则参数是拍脑袋的。T7 放后面是为了让认证逻辑先独立可测，再接进现有依赖链 —— 避免一上来就改动 104 项测试都依赖的入口。**T8 的令牌函数是纯函数，实际编码宜在 T4 之前先落地**（`/auth/csrf` 与登录响应都要用到），但**挂载到全局依赖**必须在 T4 的路由稳定之后，这样"谁需要令牌"由矩阵统一决定，而不是散落在各路由里。
+**顺序理由**：T1 先做是因为要先量出哈希的**耗时与并发内存**在目标机器上的实际值（机器的 CPU/内存决定参数），否则参数是拍脑袋的。T7 放后面是为了让认证逻辑先独立可测，再接进现有依赖链 —— 避免一上来就改动现有全部测试都依赖的入口。
 
-### 15.1 T3 的强制验收项：续期采用 A 方案（依赖层条件式 commit）及其失效条件
+**依赖图必须无环（2026-10-26 裁决 D21/D25/D26）**：`T1 → T2 → T3 → T4`；`T5 ← T4`、`T6 ← T4`；`T7 ← {T3, T4}`；`T8a ← {T3, T4, T7}`；`T8b ← {T7, T8a}`；`T9 ← T7`；`T10 ← 全部`。
+
+修订前有三处**隐性倒置**（任务表没画出来，但代码需求上真实存在），本轮逐一消除：
+
+| 原倒置 | 表现 | 消除方式 |
+|---|---|---|
+| `T4 → T5 → T4` | T4 需要 401 `invalid_credentials` / 409 `email_taken`，而这两个**类**原本写在 T5 | T4 用 `AppError` 内联（D22），T5 只抽类并逐字保留契约 |
+| `T4 → T7 → T4` | T4 的 `GET /auth/csrf` 需要"已解析会话"，读 Cookie 归 T7 | `/auth/csrf` 移交 **T8a**（D21/D26） |
+| `T4 → T8a → T4` | T4 的响应体要 `csrf_token`，令牌函数原归 T8（拆分前的编号） | `csrf_token` 一并移交 **T8a**：T4 阶段没有任何端点校验令牌，该字段在 T4 无消费者 |
+
+> 由此 T4 **不再依赖 T5 / T7 / T8a 的任何产出**，`T5`、`T6` 也不会反向成为 T4 的前置。若将来有人想"顺手在 T4 加个令牌函数"，先看这张表：那等于把无环改回有环。
+
+### 15.1 T3/T7 的强制验收项：续期采用 A 方案（依赖层条件式 commit）及其失效条件
 
 2026-10-25 裁决：续期的提交放在**解析阶段**，而不是独立短事务。已落地的实现是
 `app/services/session_renewal.py::renew_last_seen(session, session_id) -> bool`：
@@ -1095,20 +1251,60 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 > **A 方案的失效条件**：解析阶段只允许「续期」这一处写入。
 > 若将来新增任何第二个解析期写入（登录失败计数、`last_used_ip`、设备信息回填等），
 > 本方案会静默变成「连带提交」，**届时必须改用 B（独立短事务）**。
-> 此项须在 T3 的验收清单中逐项核对，不得只写注释。
+> 此项须在验收清单中逐项核对，不得只写注释。
+>
+> **P-1 裁决（2026-10-26）**：`session_service.renew` 包装函数**从 T3 移至 T7**。
+> 这是**阶段划分的修订，不是对续期功能的取消或降级** —— 续期本身已在 `renew_last_seen`
+> 落地并有 6 个用例，T7 仍须完成接线与全部验收。因此清单拆成两段：
+> T3 只对"解析阶段不写库"负责，`renew` 相关的五项一律归 T7，**且未实现的不得勾选**。
 
-**T3 必须逐项勾选的验收清单**（少一项就说明 A 的前提已被破坏）：
+**T3 已勾选的（本阶段可验证的部分）**：
 
 - [x] 解析阶段（`resolve`）**除续期外没有任何 INSERT/UPDATE/DELETE** —— T3 的 `resolve` 是**纯读**，一个字节都不写。`tests/test_session_service.py::test_resolve_does_not_write_anything` 用三层断言钉死：`last_seen_at` 不变、ORM 的 `new` / `dirty` 为空、`xmin` 系统列不变（任何 UPDATE 都会改它，比逐字段比对更难糊弄）。
 - [x] 冒烟断言：解析结束后 `session.dirty` / `session.new` 为空 —— 同上用例。
 - [x] `renew_last_seen` 的 **6** 个用例在 T3 之后**仍全绿**；且它们承载会话的临时表已从手写的 **2 列** 改为 `LIKE public.sessions INCLUDING ALL`（列名/类型/NOT NULL/CHECK/唯一约束全部照抄真实表），"临时表与真实 schema 脱节"在结构上不再可能。真实表那半边另由 `test_renew_last_seen_works_against_the_real_table` 覆盖。
-- [ ] `session_service.renew` 直接调用 `renew_last_seen`，**没有**第二处 `session.commit()` —— **未成立，但不是缺陷**：T3 范围明确排除续期接线，`session_service` 里既没有 `renew` 也没有任何 `commit()`（D17）。该项由 **T7** 在 `resolve_user_context` 里勾选。
-- [x] 提交失败时异常向上抛，调用方不得吞掉后继续发 `Set-Cookie` —— 会话服务全域无 `commit()`，这条纪律因此完全落在 `renew_last_seen` + T7 的调用点上，服务层不会出现第二个提交者。
 
-> 本轮**新增**一条 T7 必须继承的约束：`session_service` 的五个函数都只执行、不提交。注册/登录/改密会往同一个事务里写更多东西（`users`、`auth_identities`、`secret_hash`），
-> 服务层一旦自己提交，就把调用方的半成品一起交出去了 —— 那正是 §15.1 警告的"连坐"。见 §18.7 **D17**。
+> **2026-10-27 附注（证据强度，防止高估）**：第一条里 `xmin` 那一层的效力此前被说高了 —— 实测确认**同一事务内的所有写入共享同一个 `xmin`**（等于本事务的 xid），而 `db_session` 用例整跑在一个事务里，所以"`xmin` 不变"不能单独证明"没有发生过 UPDATE"（它只排除"别的已提交事务改过这一行"）。该用例真正有区分力的是前两层（`last_seen_at` 值不变、`new` / `dirty` 为空）；"真的没写"这类断言应放在 `test_session_renewal.py` 那种**真实提交**的连接上。这条附注不改变 T3 的结论（`resolve` 仍是纯读），只是把论据的强弱写准。
+
+**T7 必须逐项勾选的（P-1 裁决后新增，五项缺一不可）** —— 2026-10-27 按下列状态登记，**没有代码与证据支持的不得勾选**：
+
+- [x] **复用而非重写**：`session_service.renew` 只做委托 —— 直接调用 `renew_last_seen`，**不得**复制一套条件 UPDATE 或另写提交逻辑。
+  → 已核对（2026-10-27）：`session_service.renew()` 的函数体只有 `return renew_last_seen(db, session_id)`；条件 UPDATE 全库只有 `session_renewal._RENEW_STATEMENT` 一份。
+- [x] **提交条件**：只有条件更新命中 `rowcount == 1` 才 `commit()`，也**只有**这种情况才允许下发 `Set-Cookie`；`rowcount != 1` 一律不提交、不下发。
+  → 已核对（2026-10-27）：`renew_last_seen` 在 `rowcount != 1` 时直接返回 `False`（不 `commit`）；`deps.get_user_context` 只在返回 `True` 后才调 `refresh_session_cookie`。测试：`test_set_cookie_is_emitted_only_when_renewal_hit`、`test_renewal_writes_once_per_window_across_many_requests`。
+- [x] **解析阶段白名单（口径于 2026-10-27 精确化，原文为"`resolve_user_context` 全路径绝对零写入"）**：**会话身份解析分支**不执行续期之外的任何会话写入（`resolve` 与续期后的再解析都是纯读）；**开发身份分支**在首次初始化固定开发用户时有一次幂等 `INSERT`（`ensure_development_user` 的 `ON CONFLICT DO NOTHING` + 立即 `commit`）—— 它只发生在**完全没有会话 Cookie**的回落路径上，那一刻事务里只有这一条 INSERT、没有续期、也没有路由写入（依赖阶段先于路由体），因此**不与续期提交混在同一条事务里**，不属于生产会话续期路径的写入。**会话分支若出现第二个写入，仍必须改用 B。**
+- [x] **异常不得吞**：`commit()` 失败必须向上抛，调用方**不得**吞掉异常后继续下发 `Set-Cookie`（§7.2 的"真空洞"）。
+  → 已核对（2026-10-27）：`renew_last_seen` 不捕获任何异常；`get_user_context` 的 `try/except` 只针对 `AuthenticationRequired`（用于挂清除 Cookie 的头），不包住续期调用。测试：`test_route_failure_keeps_renewal_but_discards_route_writes`。
+- [x] **前提被打破就重估方案**（**过程性要求，不是可跑的代码行为**）：上述任一前提若被后续改动打破，必须**重新评估 B 方案并重写对应测试**，不能只补一句注释了事。
+  → 截至 2026-10-27 **未触发**：D20 裁决 ① 保住了"解析阶段只有续期一处会话写入"这个前提。若将来把过期收尾、登录失败计数之类放进解析阶段，本条立即生效（§15.1 开头的失效条件段）。
+
+> 第三项的口径修订与 D20 同源：**不是**放宽验收，而是原文把"会话分支"写成了"全路径"。改动前的表述仍可在 §18.7 D20 行的引文里看到，**不得**据"五项已勾选"推断开发身份分支也零写入。
+
+> T3 **新增**一条由 T7 继承的约束：`session_service` 的五个函数都只执行、不提交。注册/登录/改密会往同一个事务里写更多东西（`users`、`auth_identities`、`secret_hash`），
+> 服务层一旦自己提交，就把调用方的半成品一起交出去了 —— 那正是本节警告的"连坐"。见 §18.7 **D17**。
 
 **为什么不做 B（备查）**：B 每个请求额外占一条池连接（现状 `pool_size=5 + max_overflow=5 = 10`，单请求变 2 条，并发 6 就撞上限）；且 `conftest` 把 `DATABASE_URL` 置空，B 在测试里会直接 `RuntimeError`；独立连接是真提交，会让测试的事务回滚隔离失效。
+
+> **已知特性（2026-10-28，T10 实测；Round 25 裁决：只写文档、不改代码）—— 续期落败方的锁持有**：
+>
+> `renew_last_seen` 命中 0 行时按契约「什么都不做」，**既不 `commit()` 也不 `rollback()`**。
+> PostgreSQL 中一个**曾排队等待并发更新**的 `UPDATE` 会把该行的 tuple lock 持有到**事务结束**，
+> 因此**同一会话的 n 个并发请求会在解析阶段按请求时长串行** —— 第 2 个请求要等第 1 个
+> 整个请求结束才拿到锁，第 3 个等第 2 个，以此类推。
+>
+> **生产路径不会挂死**：`get_db_session` 的 `finally` 是 `session.close()`（→ `ROLLBACK`），
+> 锁在请求结束时释放。但这是**真实可观测的行为**，不是理论推演 —— 证据见
+> `docs/reports/2026-10-28-phase3-t10-test-matrix.md` §8 F2：落败方若不结束事务，
+> 6 个线程里 4 个**永久**阻塞；补上 `ROLLBACK` 后 6 个全部在 0.603s 内完成。
+>
+> **若将来需要并发化**：评估在落败分支加 `rollback()`。它在 A 方案下是安全的
+> （解析阶段此刻没有别的待提交写入），但**会改变 D8 / 本节"`rowcount != 1` → 不提交 →
+> 什么都不做"的契约**，并让 `test_session_renewal.py` 的 6 条既有用例语义变化，
+> 因此**本轮不做**，等裁决。
+>
+> 同一原因解释了 T10 并发用例为什么要显式复刻请求生命周期
+> （`_renew_in_request` 的 `finally` 里 `session.close()`）—— 不关事务，测的就是
+> "测试忘了关事务"，而不是并发语义。
 
 ---
 
@@ -1122,18 +1318,22 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | 篡改 `user_id` / `public_id` 不能跨用户 | 请求体塞 `user_id`/`public_id` → 422（`extra="forbid"`）；A 的会话拿 B 的 `item_id` → 404；A 的会话 `PATCH`/`DELETE` B 的 item → 404 |
 | 篡改 Cookie 不能越权 | 随机令牌 / 改一个字符 / 空值 / 长度 42 或 44 / 含 `=` 填充 → 全部 401 且响应体一致 |
 | 令牌四种失效 | 空闲过期 / 绝对过期 / 退出撤销 / 改密撤销 → 均 401；**日志中的成因不同、响应中相同** |
-| 登录有测试 | 正确凭据 → 200 + `Set-Cookie`（`HttpOnly` 断言用 `Set-Cookie` 原文，客户端读不到）+ 响应体含 `csrf_token`；错误密码 → 401；不存在邮箱 → 与错误密码**除 `request_id` 外逐字段相等**（断言写法与排除项见 §10.5，**不要写"逐字节相同"** —— 那必然红灯） |
-| 退出有测试 | 退出后同一 Cookie 再请求 → 401；重复退出 → 204（幂等）；**无会话退出 → 204 且不需要 CSRF** |
-| 过期/撤销有测试 | 改密后其他会话 401、当前会话 200；`DELETE /auth/sessions/{id}` 只能撤自己的；撤别人的 → 404 |
+| 登录有测试（**T4**） | 正确凭据 → 200 + `Set-Cookie`（`HttpOnly` 断言用 `Set-Cookie` 原文，客户端读不到）+ **响应体 `{ user: {public_id, display_name} }`**（**不含** `csrf_token`，D21）；错误密码 → 401；不存在邮箱 → 与错误密码**除 `request_id` 外逐字段相等**（断言写法与排除项见 §10.5，**不要写"逐字节相同"** —— 那必然红灯） |
+| 注册有测试（**T4**） | 201 + `Set-Cookie` + `{ user: {public_id, display_name} }`；`display_name` 未提供 → `null`、空串/全空白 → `null`、超 64 → 422；重复邮箱 → 409 `email_taken` **且 `users` 不新增**（D23 的回滚断言）；响应**不含**邮箱、`secret_hash`、`session_id` 等内部字段 |
+| 登录响应带令牌（**T8a**） | 同一请求的响应体在 T8a 之后**多出 `csrf_token`**，`user` 结构不变；该令牌能通过与 `/auth/csrf` 下发的令牌相同的校验 |
+| 退出有测试（**T8b**） | 退出后同一 Cookie 再请求 → 401；重复退出 → 204（幂等）；**无会话退出 → 204 且不需要 CSRF** |
+| 过期/撤销有测试（**T8b**） | 改密后其他会话 401、当前会话 200；`DELETE /auth/sessions/{id}` 只能撤自己的；撤别人的 → 404 |
 | 会话固定 | 登录前手工塞一个 Cookie → 登录后返回的是**不同**令牌；登录流程不读取任何客户端提供的会话标识 |
 | 密码不落日志 | `caplog` 全量抓取，断言不含明文密码、不含令牌原文、不含 `csrf_token` 值 |
 | 开发快捷方式不在生产生效 | `Settings(app_env="production", dev_user_enabled=True)` → `ValueError`；且该情形下**进程根本没起来**，不存在"请求级兜底" |
+
+> **`GET /auth/me` 与 `GET /auth/sessions`（T7）的验收项**：四个"未定项"已于 2026-10-26 按 **B-1～B-4** 裁决、B-5 补定邮箱口径（见 §14 的"已裁决"表），2026-10-27 已实现并有测试。**已覆盖**：字段集与"不多带字段"、`current` 由服务端计算、按 `(last_seen_at DESC, id DESC)` 排序、同一时间戳时的 `id` tie-breaker、`LIMIT 50` 截断、三条件"活跃"判据（撤销 / 绝对过期 / 空闲过期各一条）、用户隔离、`revoked_reason` 不出现、`Cache-Control: no-store`、无会话 401、开发身份 `email=null`。**未覆盖**：~~并发续期、撤销与续期竞态、以及**端点级**的 50 条上限~~ —— **三项已于 2026-10-28（T10）补齐**：`test_session_concurrency.py` 的 5 项（并发 / 竞态，含触发器精确计数）与 `test_sessions_endpoint_returns_exactly_fifty_when_more_are_active`（60 条真实会话 → 恰好 50）。**仍未覆盖**：**同一时间戳**下的排序在端点级仍不可直接构造（端点级只能靠"60 条同时间戳 + 只断言 50 条与 id 降序"间接覆盖，tie-breaker 的正面证据仍在服务层 `test_list_active_sessions_breaks_ties_by_id_desc`）。见 §16.3 与 `docs/reports/2026-10-28-phase3-t10-test-matrix.md`。
 
 ### 16.2 CSRF 与来源
 
 | 场景 | 断言 |
 |---|---|
-| 写请求缺 `Origin` | 403 `origin_not_allowed` |
+| 写请求缺 `Origin` | 403 `origin_not_allowed`（**T4**：只对 `register`/`login` 生效；**T8a**：按矩阵全量生效，含 `items` 写操作） |
 | `Origin` 在白名单外（含同站子域） | 403 `origin_not_allowed` |
 | 有会话、写请求缺 `X-CSRF-Token` | 403 `csrf_token_missing` |
 | 令牌结构损坏（少一段、非 base64url、长度不符） | 403 `csrf_token_invalid` |
@@ -1142,24 +1342,48 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | 用 A 的令牌 + B 的 Cookie | 403 `csrf_token_invalid` |
 | 只带令牌、不带 Cookie | 401（**不是** 403，也不是 200） |
 | 令牌放查询参数而非头 | 服务端不读取（写请求仍 403 `csrf_token_missing`） |
-| `GET /auth/csrf` 无会话 | 401 |
-| `GET /auth/csrf` 有会话 | 200，`Cache-Control: no-store`，`Vary: Origin` 存在；连续两次调用返回**不同**令牌但**都有效**（多标签页前提） |
+| `GET /auth/csrf` 无会话（**T8a**） | 401 |
+| `GET /auth/csrf` 有会话（**T8a**） | 200，`Cache-Control: no-store`，`Vary: Origin` 存在；连续两次调用返回**不同**令牌但**都有效**（多标签页前提） |
 | 登录/注册不带 CSRF 令牌 | 成功（这是设计，不是漏洞），但缺 `Origin` → 403 |
 | `Content-Type: text/plain` 的登录请求 | 415 或 422（明确拒绝非 JSON），不执行认证逻辑 |
 | 401 与 403 的先后 | 无会话 + 无令牌 → 401；有会话 + 无令牌 → 403 |
 
 ### 16.3 滑动续期（§7.2 的逐条验收）
 
-| 场景 | 断言 |
-|---|---|
-| 5 分钟内连发 10 个请求 | `last_seen_at` **只变一次**；`Set-Cookie` **只出现一次** |
-| 超过 5 分钟再发请求 | `last_seen_at` 前移，且**该响应**带 `Set-Cookie`，`Max-Age=604800` |
-| 条件更新未命中（`rowcount=0`） | **一定没有** `Set-Cookie`（这是"两个时钟同步"的核心断言） |
-| 会话临近绝对过期（假时钟设到第 29.5 天） | `Max-Age ≈ 43200`（半天），而不是 604800 |
-| CSRF 校验失败的写请求 | 不续期（`last_seen_at` 不变、无 `Set-Cookie`） |
-| 401 请求 | 不续期，且带清除 Cookie |
-| 并发 6 个请求（线程或 `asyncio.gather`） | `last_seen_at` 最多前移一次；无死锁；无 500 |
-| 撤销与续期并发 | 撤销后 `rowcount=0`，会话不再续期 |
+**三个测试层级，能力不同，不能互相顶替**（2026-10-27 标注）：
+
+| 层级 | 事务形态 | 能观测什么 |
+|---|---|---|
+| **单元**（纯函数，无数据库） | — | `Max-Age` 的算式本身 |
+| **服务层**（`test_session_renewal.py` 的 `join_transaction_mode="control_fully"` 独立连接） | `commit()` 是**真提交**，每个事务 `now()` 不同、`xmin` 不同 | "这一行到底有没有被写" —— **写放大只能在这一层测** |
+| **端点级**（`TestClient` + 共享 `db_session`） | 整个用例一个事务，`now()` 恒定、`xmin` 恒定 | "续期判定有没有接到响应上"（`Set-Cookie` 的有无）；**测不出写放大** |
+
+| 场景 | 断言 | 覆盖状态（2026-10-28 更新，含测试名） |
+|---|---|---|
+| 5 分钟内连发 10 个请求 | `last_seen_at` **只变一次**；`Set-Cookie` **只出现一次** | ⚠️ **部分覆盖**。`Set-Cookie` 只出现一次：端点级 `test_renewal_writes_once_per_window_across_many_requests`（首个越阈请求发、之后 5 个都不发）。**"`last_seen_at` 只变一次"在端点级不可观测**（同一事务，值与 `xmin` 都不变），由服务层承担：`test_skips_within_threshold`、`test_just_inside_the_window_is_not_renewed`；**并发形态**另由 `test_six_concurrent_renewals_write_the_row_exactly_once` 用触发器计数钉住（6 个真实事务 → 恰好写 1 次） |
+| 超过 5 分钟再发请求 | `last_seen_at` 前移，且**该响应**带 `Set-Cookie`，`Max-Age=604800` | ✅ **已覆盖**（三层都有）：端点级 `test_stale_session_is_renewed_and_cookie_reissued`（同一令牌 + `Max-Age=604800`）、服务层 `test_renews_and_commits_when_stale` / `test_just_outside_the_window_is_renewed` |
+| 条件更新未命中（`rowcount=0`） | **一定没有** `Set-Cookie`（"两个时钟同步"的核心断言） | ✅ **已覆盖**：端点级 `test_fresh_session_does_not_reissue_cookie`；服务层 `test_skips_within_threshold` 与 `test_set_cookie_is_emitted_only_when_renewal_hit`（连发两次，第二次无 `Set-Cookie`） |
+| 会话临近绝对过期（第 29.5 天） | `Max-Age ≈ 43200`（半天），而不是 604800 | ✅ **已覆盖**，但**不用假时钟**：单元 `test_max_age_at_twelve_hours_remaining_is_not_the_seven_day_cap`（注入 `now`，精确 43200）+ 端点级 `test_near_absolute_expiry_shrinks_the_reissued_max_age`（把库里的 `absolute_expires_at` 改成 `now() + 12h`，断言 `Max-Age ∈ [43190, 43200]`，允许秒级误差）。端点级那条同时守住**接线**：依赖层必须把库里的绝对期交给 `refresh_session_cookie`，而不是复用签发时的 30 天差值 |
+| CSRF 校验失败的写请求 | CSRF 失败时**仍续期**（§7.2 优先：每个通过身份解析的请求都尝试续期），但**不下发 `Set-Cookie`**。原因：续期在身份解析阶段（`get_user_context`），早于 CSRF 校验（`require_csrf` 依赖 `ctx`）；403 的异常响应会丢弃续期头，但库中 `last_seen_at` 已推进。此行为由 `test_a_csrf_rejected_write_still_renews_the_session` 钉住。 | ✅ **已覆盖（2026-10-28，Round 25 / F1 裁决 = A）**：端点级 `test_a_csrf_rejected_write_still_renews_the_session`（阳性：`DELETE /auth/sessions/{id}` 缺令牌 → 403、无 `Set-Cookie`、`last_seen_at` 前进）+ `test_a_csrf_rejected_logout_does_not_renew_the_session`（阴性对照：`POST /auth/logout` 走 `OptionalContextDep`，同样 403 但 `last_seen_at` 不变）。**本行原文"不续期"与实现相反，已按裁决改写**（详见本节末 F1 说明与 `docs/reports/2026-10-28-phase3-t10-test-matrix.md` §8 F1） |
+| 401 请求 | 不续期，且带清除 Cookie | ⚠️ **部分覆盖**。清 Cookie：`test_invalid_cookie_is_cleared_on_401`、`test_401_without_cookie_does_not_send_a_clear_header`（没带 Cookie 的 401 不得附带清除头）；**不续期**由 `resolve` 先 401 间接保证（`test_renewal_does_not_reissue_for_a_revoked_session` 断言 401 且无 `Max-Age=604800`），**没有**"401 时 `last_seen_at` 逐字节不变"的显式断言（T10 未含此项，仍为间接证据） |
+| 并发 6 个请求（线程或 `asyncio.gather`） | `last_seen_at` 最多前移一次；无死锁；无 500 | ✅ **已覆盖（2026-10-28，T10）**：`test_session_concurrency.py` 的 `test_six_concurrent_renewals_write_the_row_exactly_once`（6 个**真实事务** + 人为行锁窗口：结果恰为 `[False]×5+[True]`、触发器计数 `== 1`、每个线程都等过锁）+ `test_concurrent_renewals_do_not_deadlock_or_leak_commits`（去掉锁窗口，真实竞争：无异常、恰 1 个命中、计数 1）。**写入次数用触发器精确计数**（`xmin` 只能证明"写过"、证明不了"写了几次"） |
+| 撤销与续期并发 | 撤销后 `rowcount=0`，会话不再续期 | ✅ **已覆盖（2026-10-28，T10）**：`test_revocation_after_a_successful_renewal_still_revokes`（续期先提交 → 撤销仍生效、撤销后不再续命）、`test_revocation_before_renewal_blocks_the_renewal`（撤销先提交 → 陈旧行上命中 0 行、`last_seen_at` 逐微秒不变、计数 0）、`test_concurrent_revocation_and_renewal_never_resurrects_a_session`（5 轮真实交错，顺序无关不变量：撤销必命中、`writes == (1 if 续期赢 else 0)`、尘埃落定后不再前进）。串行版本 `test_revoked_session_is_never_renewed` 仍在 |
+
+> **一句话结论（2026-10-28 更新）**：§7.2 的核心承诺（"`rowcount==1` 才发 Cookie"）与 `Max-Age` 收缩早已钉住；本轮把**并发、竞态、端点级 50 条上限**三格补齐，并把 CSRF 那一格从 ⏸ 变为 ✅（**结论与原文相反，按 F1 裁决改的是文档**）。**唯一仍在证据之外的是"401 时 `last_seen_at` 逐字节不变"**（现为间接证据），以及 §16.1 注里列的 T5 spy 断言与 §10.5 的 A1–A5。实现看起来正确不等于已验证 —— 验收结论见 §20。
+
+> **F1（2026-10-28，Round 25 裁决 = A：只改文档、不改代码）—— 为什么 CSRF 失败仍会续期**：
+> 续期发生在 `deps.get_user_context`，而 `deps.require_csrf(request, ctx: UserContextDep)` 的
+> `ctx` 正是 `get_user_context` 的产物 —— **身份解析（含续期）必然先于 CSRF 校验执行**，
+> 这是依赖图的顺序，不是漏写了一个判断。403 响应不带 `Set-Cookie`，是因为
+> `AppError` 的异常处理器另造了一个 `JSONResponse`，依赖里写进 `Response` 的续期头随
+> 那个对象一起被丢弃：**副作用已落库，只是没告诉浏览器**。
+>
+> 要满足本行**原文**（"`last_seen_at` 不变"）就得把续期挪到 CSRF 之后，那会同时打破
+> §7.2（"每个通过身份解析的请求都尝试续期（含 GET）"）与 §15.1 的 A 方案
+> （续期是解析阶段唯一的会话写入点，位置不能拆）。因此 Round 25 裁决为 **A：改本行措辞**，
+> 实现保持不动。**已承认的后果**：能发出"带 Cookie 但 CSRF 必然失败"的跨站请求的一方可
+> 借此把空闲计时器一直推后；绝对上限 30 天不受影响，且 `SameSite=Lax` 下这类请求本就
+> 不携带 Cookie（同站子域除外），因此按"低风险、可接受"记录，不引入额外机制。
 
 ### 16.4 限流（§11.4）
 
@@ -1172,7 +1396,7 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | 422 不回显输入 | `{"password":"short"}` → 响应全文不含 `short` |
 | CORS | 预检请求（`OPTIONS`）对白名单外来源不返回 `Access-Control-Allow-Origin`；带凭据时不返回 `*` |
 | 迁移往返 | ✅ **T2 已验证**（2026-10-26）：`alembic upgrade head` → `downgrade -1` → `upgrade head` 均成功，且 `users` / `items` 的结构指纹在往返前后逐字节相同（列、类型、可空、默认、约束、索引） |
-| 现有测试 | 全部保持通过。T2 完成时基线为 **214 项**（T1 的 180 项 + T2 新增 34 项：模型契约 14、数据库行为 20；同时 `test_model_registry` 由 5 项扩到 19 项） |
+| 现有测试 | 全部保持通过。**基线沿革（每次均为实测，不是估算）**：T2 完成 **214**（T1 的 180 + T2 新增 34：模型契约 14、数据库行为 20；同时 `test_model_registry` 由 5 扩到 19）→ T3 阶段 **272**（= 214 + 58）→ T4/T5 轮 **321 → 354** → T7 验收轮 **389** → T8b 轮 **476** → T9 轮 **512** → **T10 轮 520**（+8：并发续期 2、撤销 × 续期 3、端点级 50 条上限 1、CSRF 失败 × 续期 2）。见 `docs/reports/2026-10-28-phase3-t10-test-matrix.md` §0 与 §13 |
 
 **测试隔离**：沿用 Phase 2 的外层事务 + `Session(bind=connection)` 方案（`join_transaction_mode=conditional_savepoint`），保证测试零残留。**新表不需要任何清理机制**：隔离靠"外层事务最终 rollback"，`auth_identities` / `sessions` 与 `users` / `items` 走的是同一条路径，仓库里**没有**也不该有 `TRUNCATE`（此前本节写成"新增表加入 TRUNCATE 顺序"与实现不符，2026-10-26 T2 更正）；`conftest.REQUIRED_TABLES` 只负责"迁移没跑就 skip"，不负责清数据。**唯一约束相关的测试必须真的走到 `IntegrityError`**（不能只测应用层分支），否则唯一性那条结论没被验证。注意这只证明"约束有效"，**不证明并发安全**（D16）。
 
@@ -1190,7 +1414,9 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | `app/services/identity.py::resolve_user_context` | ✅ **签名会变**（不是"只换实现"） | 现签名 `(session: Session)` 读不到 Cookie，T7 必须改为可访问 `Request`；`app/api/deps.py::get_user_context` 需同步传参。**本行修正了此前"只替换实现"的说法**——签名不变就取不到 Cookie，任务不可实现 |
 | `errors.py` 异常处理器 | ✅ **需要改**（2026-10-25 已完成） | 原判断"❌ 不改"是**错的**：`AuthenticationRequired` 是 401 的唯一出口，而会话 Cookie 是 `HttpOnly`、前端 JS 删不掉，只能由服务端在 401 上下发 `Set-Cookie: ...; Max-Age=0`。已给 `AppError` 增加可选 `headers`（默认 `None`，现有调用零改动），`_app_error_handler` 透传给 `JSONResponse`；回归测试 `apps/api/tests/test_error_headers.py`（3 例，改动前必红）。响应信封形状不变 |
 | `config.py` 开发身份门禁 | ❌ 不改 | 保留，补测试。**`auth_mode` 仍两值**（`development_identity` / `unauthenticated`），**不得**为展示 `session` 而改造它 —— `session` 是单请求事实，属于请求级的 `UserContext.origin`，不是进程配置（§13、§15.1） |
-| 配置项 | ✅ 新增 3 个**有默认值**的项：`SESSION_IDLE_TIMEOUT`(7d) / `SESSION_ABSOLUTE_TIMEOUT`(30d) / `AUTH_HASH_CONCURRENCY`(4)；`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 沿用 D7 的规划。⚠️ `AUTH_HASH_CONCURRENCY` 的字段**当前尚未存在**，按 D11 于 T5 与信号量一起落地（§8.3） | **不新增必须人工填写的密钥**（CSRF 令牌复用会话令牌哈希作 key），因此现有 `.env` 无需修改即可启动 |
+| 配置项（**当前实现**） | ✅ 已新增 **2** 项 | ① `cookie_secure: bool = False`，由它派生 Cookie 名；`production + False` → `Settings` 构造期 `ValueError`（D24）。`COOKIE_NAME_PREFIX` **已废弃**，不要再加。其余 Cookie 属性是固定值、不做配置。② `auth_hash_concurrency: int = 4`（**T5 已落地**，2026-10-27 核对）：合法范围 **1–4**（`AUTH_HASH_CONCURRENCY_MIN/MAX`），由 `@field_validator` 在**构造期**校验，越界时 `Settings(...)` 抛 pydantic `ValidationError`（`ValueError` 的子类）；此外 `security._hash_gate_semaphore()` 还有第二道守卫：容量 `< 1` 时抛 `ConfigurationError`（防 `model_construct` 之类绕过校验、得到一个永久阻塞的闸门）。该闸门是**进程内**限制，N 个 worker 即 N × 上限（§8.3）。**无新增必填密钥**（CSRF 复用会话令牌哈希作 key），现有 `.env` 无需修改即可启动 |
+| 配置项（**规划，尚未实现**） | ❌ 本轮不改 | **只剩** `SESSION_IDLE_TIMEOUT` / `SESSION_ABSOLUTE_TIMEOUT` 两个字段**当前不存在**：超时值现为 `session_service` 的模块常量 `7` / `30`（本轮明确：不改代码、不制造"常量 + 配置"双源，D28）。⚠️ 本行此前还列了 `auth_hash_concurrency` 为"不存在"，与代码不符（它按 D11 已在 T5 与信号量一起落地），2026-10-27 更正 |
+| `app/services/auth_service.py`、`app/api/v1/schemas/auth.py`、`app/api/v1/routes/auth.py` | ✅ 新增（T4） | 三者**目前都不存在**。`auth_service` 是**唯一**拥有注册事务的层（D23）。`session_service` 保持不提交（D17）。**2026-10-27 更正：三者均已存在**（T4 落地，T5 抽类后仍在此三处），另有 `app/api/cookies.py`；全部**未提交** |
 | `sessions` / `auth_identities` | ✅ 新增（2026-10-26 已迁移） | 一次迁移，revision `af37d9912ee1` |
 | 迁移 | ✅ 新增 1 个 revision | `upgrade` → `downgrade` → `upgrade` 往返已通过，`alembic check` exit 0 |
 
@@ -1213,7 +1439,7 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 | D4 | 密码策略 | **≥12 字符**，不强制大小写/符号组合（NIST 基线）；拒绝常见弱口令与"与邮箱相同" | 低（一个校验函数） |
 | D5 | 注册后是否自动登录 | **自动登录**（直接下发会话 Cookie） | 低 |
 | D6 | 设备管理页面 | 本阶段**只做后端接口**（`GET/DELETE /auth/sessions`），UI 留到 Phase 5 | 低 |
-| D7 | 生产域名与 HTTPS | **暂不部署生产**。`COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 做成配置项：开发（`http://localhost`）用 `wm_session` + 非 `Secure`；上线时切 `__Host-wm_session` + `Secure` | 低（配置位已预留，见 §9.1） |
+| D7 | 生产域名与 HTTPS | **暂不部署生产**。**`cookie_secure` 一个布尔项即可**：开发（`http://localhost`）→ `False` + `wm_session`；上线 → `True` + `__Host-wm_session`（名字**派生**，不单独配前缀）。⚠️ 2026-10-26 修订（D24）：原文的 `COOKIE_SECURE` / `COOKIE_NAME_PREFIX` 两个配置位会导致"名字与 `Secure` 不一致"（例如 `__Host-` + 非 Secure 被浏览器直接拒收），已改为单字段派生 + 生产守卫 | 低（T4 落地字段与守卫，见 §9.1） |
 
 > D7 的隐含结论：Phase 3 交付物只在 `localhost` 验证，**不能**把它当成"已在公网安全运行"。真正上线前必须补：固定域名、TLS 证书、`COOKIE_SECURE=true`、CORS 白名单换真实域名、限流从进程内换 Redis（多实例）。这些已写进 §19 与本表，不会被遗忘。
 
@@ -1227,7 +1453,7 @@ rowcount != 1  →  不提交     →  False  →  上层不发 Set-Cookie
 
 | # | 决策 | 结论 | 对实现的影响 |
 |---|---|---|---|
-| **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + **6** 个用例；T3 必须复用，失效条件与逐项验收清单见 **§15.1** |
+| **D8** | 滑动续期的事务边界 | **A：依赖层条件式 commit**（`rowcount==1` 才 `commit()`），**不采用**独立短事务（B） | 已落地 `app/services/session_renewal.py::renew_last_seen` + **6** 个用例。**P-1 裁决（2026-10-26）：包装函数 `session_service.renew` 由 T3 移至 T7** —— T3 不含它；**T7 必须复用 `renew_last_seen`，不得复制一套独立的条件更新与提交逻辑**。失效条件与验收清单见 **§15.1** |
 | **D9** | `auth_mode` 是否三值 | **不拆成三值**：进程级 `auth_mode` 保持两值，请求级来源用 `UserContext.origin`（已有 `authenticated`），审计日志输出 `identity_source` | `config.py` / `health.py` **都不用改**；只影响 T7 构造 `UserContext` 与 T9 的日志字段（§13、§17） |
 
 ### 18.5 2026-10-26 第三轮裁决（D10、D11、D12）
@@ -1256,14 +1482,78 @@ T2 落地两张表时出现了四处设计文档没写、但必须当场定的�
 ### 18.7 2026-10-26 第五轮裁决（D17–D20，T3 的四项口径）
 
 T3 落地会话服务时遇到四处文档没写死、或文档自相矛盾的地方。前三项已当场定下，
-**第四项是真正的冲突，未裁决**。
+**第四项是真正的冲突，已于 2026-10-26 裁决为方案①「保持纯读」**（下表 D20）。
 
 | # | 决策 | 结论 | 影响 / 原文位置 |
 |---|---|---|---|
-| **D17** | 会话服务是否拥有事务边界 | **不拥有**：`issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` **五个函数都不 `commit()`** | 与 `ItemRepository`（写方法内部 commit）**刻意相反**：会话写入永远与别的东西同属一个工作单元（注册要同时建 `users` + `auth_identities` + `sessions`；改密要同时写 `secret_hash` 并撤销其它会话）。服务层自己提交会把调用方尚未写完的半成品一起交出去 —— 正是 §15.1 那个"连坐"。反过来"忘了 commit"不会静默：解析侧查不到刚签发的会话，登录测试立刻红 |
+| **D17** | 会话服务是否拥有事务边界 | **不拥有**：`issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` **五个函数都不 `commit()`** | 与 `ItemRepository`（写方法内部 commit）**刻意相反**：会话写入永远与别的东西同属一个工作单元（注册要同时建 `users` + `auth_identities` + `sessions`；改密要同时写 `secret_hash` 并撤销其它会话）。服务层自己提交会把调用方尚未写完的半成品一起交出去 —— 正是 §15.1 那个"连坐"。反过来"忘了 commit"不会静默：解析侧查不到刚签发的会话，登录测试立刻红。**2026-10-26 扩展（D23）**：提交权按层划分 —— **用例级服务**（`auth_service`）拥有并提交注册事务；**构件级服务**（`session_service`）不提交；**路由不提交**；`session_renewal` 按 D8 是唯一例外。完整表述见 §6.4 的"事务所有权与提交/回滚点"表（该表为唯一权威） |
 | **D18** | `user_agent` 的截断语义（§6.3 只写了"截断存储"） | **按字符截断到 255**、去首尾空白、空串归一为 `NULL`、**超长不拒绝** | 列是 `VARCHAR(255)`，PostgreSQL 按字符计长：按字节截会让中文 UA 在 85 个字符左右就被砍掉，白扔一半空间。截断而非拒绝，是因为 UA 完全由客户端控制 —— 为它返回 400 等于让任何人用一个超长 UA 把别人挡在门外 |
 | **D19** | `purge_expired` 的保留期 **N**（§7.4 只写了"超绝对期 N 天后"） | **N 仍未定 → 不设默认值**，实现为必填参数 `retention_days` | 给默认值就等于在一行常量里替产品定策略，而且以后没人会回来核对它。删除判据只有一条 `absolute_expires_at <= now() - N 天`：绝对到期是不可挽回的硬上限，越过它的行**不可能**再通过 §7.1 的四判据，因此这条 DELETE 删不掉活会话。空闲过期与"已撤销但未到绝对期"都**不**构成删除理由 |
-| **D20** | §7.2「读到存在但已过期的行时，best-effort 写 `revoked_at` + `revoked_reason`」与 §15.1 A 方案的冲突 | ⚠️ **未裁决**。T3 的取法：`resolve` **纯读**，一个字都不写 | 两者不能同时成立 —— 在 `resolve` 里写 `revoked_at`，`renew_last_seen` 的 `commit()` 会把这一行一起提交，A 方案的边界当场失效。A 方案是后拍板且更严的一条（它决定 `commit()` 放在哪里），所以 T3 按 A 走。**T7 接线前必须二选一**：① 把过期收尾移出解析阶段（交给 `purge_expired` 或一个独立的收尾步骤）；② 整体改用 B（独立短事务）。过期原因 `idle_expired` / `absolute_expired` 的写入路径依赖这个决定（§6.3 末段） |
+| **D20** | §7.2「读到存在但已过期的行时，best-effort 写 `revoked_at` + `revoked_reason`」与 §15.1 A 方案的冲突 | ✅ **已裁决（2026-10-26）= 方案①「保持纯读」** | 三条结论：① **`resolve` 与会话身份解析分支零写入**（解析失败只返回 `None`）；② **续期是会话解析过程中唯一允许的会话写入点**（`renew_last_seen`）；③ **过期会话的审计缺口用查询发现**，不靠写字段 —— `absolute_expires_at < now() AND revoked_at IS NULL` = 绝对过期；`last_seen_at < now() - 7d AND absolute_expires_at > now() AND revoked_at IS NULL` = 空闲过期（语义等价、零写入）。**方案①+（把过期记账移进清理任务：先标记 `revoked_at`、再由 `purge_expired` 删除）未批准**：它需要调度器/定时编排，§7.4 明确"引入调度器不在本阶段范围"，且"标记点"与"删除点"会把 D19 的单个 `N` 拆成两个时间 —— 已作为待办记在 §19。**方案②（允许 `resolve` 写入）被否决**：它在最容易发生的一格里会静默失效 —— 活跃用户撞 30 天上限时 `last_seen_at` 是新的，`renew_last_seen` 的 `rowcount` 为 0（不 `commit`），`resolve` 写下的 `revoked_at` 会随 Session 关闭被回滚，于是"审计已完整"只是错觉；同时它把手持过期 Cookie 的重放变成写放大器。**开发身份首次初始化用户的那一次幂等 `INSERT` 不在此列**（那是无 Cookie 回落路径的初始化行为，不与会话续期同事务，见 §15.1 第三项）。**连带未决**：§13.3 的日志成因区分（`auth.session.idle_expired` / `absolute_expired`）在纯读实现下无法靠写入产生，需 T9 决定"加一次额外查询"还是"放弃区分" |
+
+---
+
+### 18.8 2026-10-26 第六轮裁决（D21–D27，T4 开工前的阶段边界）
+
+T4 开工前审查暴露出三处**阶段倒置**（`T4↔T5`、`T4↔T7`、`T4↔T8`）和四处**文档与代码不符**。下列七项已裁决，逐条落在正文，本节只做索引（避免同一规则两处各写一份）。
+
+| # | 决策 | 结论 | 原文位置 |
+|---|---|---|---|
+| **D21** | `csrf_token` 的时点 | **T4 的注册/登录响应只有 `{ user }`，不含 `csrf_token`**；令牌生成/校验、`GET /auth/csrf`、响应体补字段一律归 **T8a**。理由：T4 阶段没有任何端点会校验令牌（`items` 写操作到 T8a 才挂载），字段没有消费者；提前造一套令牌实现 = §9.5 批评的"安全表演"。T8a 补字段时**不得改变 `user` 结构** | §5 流程图脚注、§9.4 第 4 行、§9.9、§14 行与阶段表、§15 T4/T8a、§16.1 |
+| **D22** | 错误码的承载方式 | **T4 不新增错误类**，用 `AppError(message, code=..., status_code=...)` 内联 `invalid_credentials`(401) / `email_taken`(409)。**T5 抽类时必须逐字保留 `code`/状态码/`message`**。**禁止**用 `AuthenticationRequired` 表达登录失败（那是会话失效语义，还要附带清 Cookie 的头）。**422 不再需要专用处理器**：全局处理器已只输出 `loc`/`msg`/`type`，T4 只加"不回显输入"断言 | §10 实现要点、§10.2、§15 T4/T5 |
+| **D23** | 事务所有权 | **用例级服务可提交、构件级服务不提交、路由不提交**：`auth_service.register()` 拥有 `users`+`auth_identities`+`sessions` 的单一事务（成功才 `commit`，失败先 `rollback`）；`session_service` 保持 D17；`session_renewal` 按 D8 是唯一例外。**唯一权威表述在 §6.4 的表**，其他章节只引用不复述 | §6.4 事务表、§15 T4/T7/T8b、§18.7 D17 |
+| **D24** | Cookie 配置 | 只加 **`cookie_secure: bool = False`**，Cookie 名由它派生（`__Host-wm_session` / `wm_session`）；**`COOKIE_NAME_PREFIX` 废弃**（两个字段会让"名字与 `Secure`"不一致，而该失败现象极难定位）。`production + cookie_secure=False` → **`Settings` 构造期 `ValueError`**，不允许只警告。`HttpOnly`/`Path=/`/`SameSite=Lax`/无 `Domain`/无 `Expires` 是固定值，只写在一个工具函数里 | §9.1 属性来源与派生规则、§17 配置项、§18 D7 |
+| **D25** | T4 的最小 `Origin` | T4 对 `register`/`login` **先实现最小 `Origin` 校验**（缺失或不在 `settings.cors_origin_list` → 403 `origin_not_allowed`，白名单与 CORS 配置同源）；**T8a 只抽取不改行为**。**不允许"T4 先放宽、T8a 再收紧"**——那就是真空窗 | §9.6 阶段挂载表、§15 T4/T8a、§16.2 |
+| **D26** | 端点阶段归属 | `register`/`login` → **T4**；`/auth/me`、`GET /auth/sessions` → **T7**；`/auth/csrf` → **T8a**；`logout`、`DELETE /auth/sessions/{id}`、`POST /auth/password` → **T8b**。`GET` 与 `DELETE` 的 `/auth/sessions` **分属两个阶段**，不得合并 | §14 阶段表、§9.6、§15 |
+| **D27** | 注册请求的 `display_name` | **允许提供、可选**：`max_length=64`（与 `users.display_name VARCHAR(64)` 一致）、**空串归一为 `NULL`**（不是空字符串）、**未提供即 `NULL`**；`str_strip_whitespace` 后判空。响应里的 `user` 只有 `public_id` + `display_name`，**不含邮箱**。**不得**顺带改变其他用户资料字段的语义（本阶段没有别的资料字段） | §14 register 行、§15 T4、§16.1 |
+
+**本轮同时更正的三处文档与代码不符**（不是新规则，是纠错）：① §10.2 的"认证路由专用 422 处理器"——全局已满足；② §17 的"已新增 3 个配置项"——三个字段都不存在；③ §6.4.1 G7 的"仓库里还没有 `app/schemas/`"——实际是 `app/api/v1/schemas/`，缺的是认证 schema。
+
+**本轮不改动的**：§15.1（D20 与 T7 的五项清单原文保留）、T3 的任何代码与测试、`config.py`、迁移。**本节的裁决不构成 T4 的开工授权**，准入仍按 §20 的独立判定。
+
+---
+
+### 18.9 2026-10-26 第七轮：`D-A`～`D-H` 的落盘对照与本轮补齐
+
+`D-A`～`D-H` 是 T4 开工前下发的八条裁决；§18.8 的 **D21–D27** 是它们按"一条规则只写一处"编号后的正式条目。**两批是同一组决策的两种记法**（不是两组独立裁决）—— 但当时没有保留 `D-A` 字面标记，导致按 `D-A` 检索时零命中、看起来像"从未执行"。本节建立显式对照，并补掉三处真实缺口。
+
+| 原裁决 | 正式条目 | 主题 | 核对结果 |
+|---|---|---|---|
+| **D-A** | **D21** | `csrf_token` 的时点：T4 响应只有 `{ user }`，字段与校验归 T8a | ✅ 已完整（§5 / §9.4 / §9.9 / §14 / §15 / §16.1 六处一致，无旧条款残留） |
+| **D-B** | **D23** | 事务所有权：路由不提交、用例级服务唯一提交、构件级不提交 | ✅ 已完整（§6.4 表为唯一权威，§15 T4/T7/T8b 均引用不复述） |
+| **D-C** | **D27** | 注册 `display_name`：≤64、空串归一 `NULL`、未提供即 `NULL` | ✅ 已完整（请求 Schema / 响应 Schema / 流程 / 验收四处对齐） |
+| **D-D** | **D26** + §15 `T8a` / `T8b` 两行 | T8 拆为 T8a（令牌与来源基础设施）/ T8b（受保护写端点） | ✅ 已完整（§9.6 矩阵、§14 阶段表、§16.1/§16.2 均已按拆分标注） |
+| **D-E** | **D26** + §15 `T7` 行 + §14 未定项表 | `GET /auth/sessions` 归 T7；明确 T3 无列表函数 | ✅ 已完整（该轮把未定四项标为"待人工决定"、未编造字段；**2026-10-26 已按 B-1～B-4 裁决、2026-10-27 已实现，见 §14 的"已裁决"表**） |
+| **D-F** | **D24** | `cookie_secure` 单字段派生 + 生产构造期守卫 | ⚠️ **本轮补 §9.1 残留旧名**（详见下表第 1 条） |
+| **D-G** | **D28**（本节补编号） | `SESSION_*` 属规划、当前未实现 | ⚠️ **本轮补编号**：此前只有 §17 一行，没有决策条目 |
+| **D-H** | **D25** | T4 最小 `Origin`；T8a 只抽取不改行为、行为逐字一致 | ⚠️ **本轮补 §19.2**（`/items` 窗口此前无人记录） |
+
+**D28（补编号，内容不变）**：`SESSION_IDLE_TIMEOUT` / `SESSION_ABSOLUTE_TIMEOUT` 是**规划中的配置，当前不存在**；T3 使用 `session_service` 的模块常量 **7 天 / 30 天**。本轮**不引入**"常量 + 配置"双源，也不把规划写成已实现能力。规则原文见 §17 的"规划，尚未实现"行。
+
+**本轮补齐的三处缺口**（均为 `D-A`～`D-H` 已裁决、但正文没落到位的点）：
+
+| # | 位置 | 原状 | 修正 |
+|---|---|---|---|
+| 1 | §9.1 Cookie 属性表 | 名称行写 `COOKIE_SECURE=true` —— 这是 v1 的**旧配置名**，与实际字段 `cookie_secure` 不符；读者会以为要新增一个叫 `COOKIE_SECURE` 的配置位 | 改为 `cookie_secure=false` / `cookie_secure=true`；环境变量名 `COOKIE_SECURE` 只在派生规则段说明一次（配置项名与环境变量名不再混用） |
+| 2 | §19 | 只有"本轮不做"清单，**没有**记录 T7→T8a 之间 `/items` 写操作没有 CSRF 保护 | 新增 **§19.2**：写明窗口的起止阶段、成因（拆分顺序的必然产物）、三项接受前提与关闭条件 |
+| 3 | §6.4 | 只写"识别依据是约束名"，**没写**约束名从哪个字段读 | 增补 `exc.orig.diag.constraint_name` 的读取顺序（先 `sqlstate` 后 `constraint_name`）、禁止按消息文本匹配、空值不得降级为 409、两条分支的测试要求 |
+
+> 第 3 条不是"补一句实现细节"：`diag.constraint_name` 为空或按旧方式（匹配 `23505` / 消息文本）判定时，**其他唯一约束的冲突会被误报成 `email_taken`** —— `users.public_id` 恰好也有 UNIQUE。这正是 D-B/D-C 里"按约束名判"那条口径唯一能被静默破坏的方式。
+
+**本轮不改动的**：§18.1–§18.8 的任何结论、§15.1（D20 与 T7 五项清单原文保留）、T3/T4 的任何代码与测试、`config.py`、迁移、`.env`。**本节同样不构成 T4 的开工或提交授权。**
+
+---
+
+### 18.10 2026-10-27 第八轮：T7 验收后的口径补充（D29–D30）
+
+T7 实现完成、验收审计与测试补齐之后，有两处口径需要落定、一处债务需要登记。本节**不改任何代码**，只记录结论与待决项。
+
+| # | 主题 | 结论 |
+|---|---|---|
+| **D29** | `list_active_sessions(limit < 1)` 的异常类型 | **抛内建 `ValueError`**（2026-10-27 确认，保持现状）。理由：这是**内部函数的参数校验**，不是配置加载错误；`limit` 只由内部调用方传入（默认 `ACTIVE_SESSION_LIMIT = 50`，路由不暴露该参数），把它当"服务端配置错误"渲染成 500 `configuration_error` 并不比 `ValueError` 更准确。**与 `security._hash_gate_semaphore()` 的 `ConfigurationError` 并存、不统一** —— 那一处防的是"配置被绕过"，属配置层。⚠️ 本行为在此前**没有任何文档规定**，D29 是第一个明确口径，不是"文档早已规定"；测试 `test_list_active_sessions_rejects_a_non_positive_limit`（`limit=0` / `-1` / `-50`）断言的就是它。**不得**为"类型统一"去改业务代码 |
+| **D30** | `app/services/identity.py` 依赖 `app/api/cookies.py` | **记录为分层债务，待人工决策，本轮不重构、不改导入路径、不建新模块**。事实：`services`（内层）导入 `api`（HTTP 层）的 `session_cookie_name`，是一次**反向依赖**。**核查结论（2026-10-27）**：① **无循环导入** —— `import app.services.identity` / `app.api.deps` / `app.api.cookies` 三种首导入顺序均成功；② 目前**只有一份** Cookie 名派生逻辑（`api/cookies.py::session_cookie_name`），无第二份副本；③ **未发现**由该依赖造成的功能或安全问题。**可选方向（未批准）**：把 `DEV_SESSION_COOKIE_NAME` / `SECURE_SESSION_COOKIE_NAME` 与 `session_cookie_name()` 下沉到 `app/core/`（core 不依赖 services/api），`api/cookies.py` 保留同名兼容导出；影响面 = 1 个新模块 + 2 处导入 + 既有测试的导入路径，需单独立项 |
+
+> **D30 的取舍点**：眼下"重复一份常量"比"反向依赖"更危险 —— 两个 Cookie 名都好使会让 `__Host-` 加固当场归零（§9.1）。当初选反向依赖不是因为它"正确"，而是因为它是当时更小的恶。**这一条不构成重构授权。**
 
 ---
 
@@ -1281,6 +1571,7 @@ T3 落地会话服务时遇到四处文档没写死、或文档自相矛盾的�
 - 审计日志的持久化与查询界面（先写结构化日志）
 - 生产部署、域名与 TLS 配置（D7：本阶段只在 `localhost` 验证，`Secure` / `__Host-` 前缀留配置位、不启用）
 - 会话表的历史清理定时任务（只留 `purge_expired` 接口）
+- **过期会话的两阶段记账（先标记 `revoked_at`、再由 `purge_expired` 删除）—— 即 D20 的"①+"备选**：**仍未批准**，需要调度器等定时编排机制（§7.4 明确"引入调度器不在本阶段范围"），**不属于当前 T7 的实现范围** —— T7 按方案① 保持纯读（§18.7 D20）。**不得**据本行开工
 
 ### 19.1 计划中的 runbook（**本轮不创建文件**）
 
@@ -1295,6 +1586,36 @@ T3 落地会话服务时遇到四处文档没写死、或文档自相矛盾的�
 | 5. 故障对照表 | 401/403 各 `code` 的含义、前端该做什么、服务端日志该看哪条 |
 | 6. 上线检查清单 | TLS、`COOKIE_SECURE=true`、`Origin` 白名单用真实域名、`Vary: Origin`、`no-store`、限流形态（单实例假设是否仍成立） |
 | 7. 禁止事项 | 不要给 Cookie 设 `Domain`；不要把令牌放 URL；不要用 `X-Requested-With` 当防护；不要在多 worker 下声称限流有效 |
+
+### 19.2 已知风险：`/items` 写操作在 T7 → T8a 之间没有 CSRF 保护（**已于 2026-10-27 关闭**）
+
+> **状态：已关闭**（2026-10-27，T8a / Round 21）。关闭动作＝给 `/items` 的 `POST` / `PATCH` / `DELETE` 挂上 `Depends(require_origin)` 与 `Depends(require_csrf)`（`apps/api/app/api/v1/routes/items.py`）。当时代码**未提交**（HEAD 仍 `2990624`），因此本条记录的"关闭"指**工作区实现 + 自动化证据**，不是某个提交号。
+>
+> **关闭的证据**（两条缺一不可，否则 403 也可能只是"所有写都坏了"）：
+> - `tests/test_csrf_api.py::test_items_write_without_csrf_header_is_forbidden` —— 有会话、有合法 `Origin`、缺令牌 → **403 `csrf_token_missing`**，且随后 `GET /items` 为空（被拦下的请求零写入）；
+> - `tests/test_csrf_api.py::test_items_write_with_valid_csrf_succeeds` —— 带合法令牌 → **201**。
+>
+> 补充证据：`test_items_mutations_also_require_csrf` 逐项覆盖 `PATCH` / `DELETE`；`test_origin_is_checked_before_csrf` 证明来源先于令牌（§7.3 的顺序）。报告见 `docs/reports/2026-10-27-phase3-t6-t8a-rate-limit-and-csrf.md`。
+>
+> **本条按原约定保留，不删除** —— 下面的成因与三个接受前提是"拆分顺序为什么会造出窗口"的原始记录，删掉它就等于把这次教训一起删掉。T10 仍需按第 3 条前提做一次显式复验。
+
+§9.6 的矩阵要求 `/items` 写操作（`POST` / `PATCH` / `DELETE`）同时具备 `Origin` 校验与会话绑定的 `X-CSRF-Token`，而**这两个依赖都归 T8a**。D25 只保证了 `register` / `login` 在 T4 就有最小 `Origin` 保护，**没有**覆盖 `items`：
+
+| 阶段 | `/items` 写操作的实际防护 | 浏览器是否持有真实会话 | 风险 |
+|---|---|---|---|
+| T4 及以前 | 无 `Origin`、无 CSRF；`UserContext` 来自开发身份或直接 401 | 否 | 无（没有可借用的身份） |
+| **T7 起（窗口打开）** | **仍无 `Origin`、仍无 CSRF** —— T7 只改 `resolve_user_context` 让它读 Cookie | **是** | ⚠️ 跨站伪造的写请求会以受害者身份被执行，直到 T8a 挂载依赖 |
+| T8a 起（窗口关闭，**2026-10-27 已实现**） | 按 §9.6 全量生效 | 是 | 无 |
+
+**为什么会存在**：T7 的职责是"把会话接进身份解析"，T8a 的职责才是"挂 CSRF / Origin 依赖"。两者在 §15 的依赖图上是相邻任务（`T8a ← {T3, T4, T7}`），**中间必然有一段时间会话已生效、而依赖尚未挂载**。这不是配置疏漏，是拆分顺序的直接后果 —— 因此必须写下来，而不是等它被"发现"。
+
+**接受这个窗口的三个前提（缺一不可）**：
+
+1. **不对外提供真实用户数据**。D7 明确本阶段只在 `localhost` 验证；若有人要在 T7 之后、T8a 之前部署，`/items` 写操作必须暂时下线（返回 501），**不允许**"先上线再补防护"。
+2. **不把它当成零风险**。`SameSite=Lax` 只挡跨**站**；同站子域（§3.2 T3 假设会失陷的 `blog.example.com`）仍可发起同站请求，此时 Cookie 照常携带。
+3. **T10 必须显式验收窗口已关闭**。§16.2 的「写请求缺 `Origin` → 403」在 T8a 之后必须覆盖 `items` 写操作；只测 `register` / `login` 等于没有关闭这条风险。
+
+> 这是 D25「不允许 T4→T8a 之间出现写操作无保护窗口」的**唯一例外**，且例外范围被严格限定在 `/items`。**本条目必须留在文档里直到 T8a 完成**；关闭后改为"已关闭"，并写明关闭它的提交号，不得直接删除本条。
 
 ---
 
@@ -1316,9 +1637,104 @@ T3 落地会话服务时遇到四处文档没写死、或文档自相矛盾的�
 | §18 **D13–D16**（T2 的四项口径） | ✅ **已拍板**（2026-10-26）：不继承 `TimestampMixin` / 加撤销字段一致性 CHECK / 不加 `UNIQUE(user_id, provider)` / 不要求真并发测试。见 **§18.6** |
 | T2（身份与会话模型 + 迁移） | ✅ **已完成并已迁移**：`af37d9912ee1`（`down_revision=6efff137cb6c`）。两张表已建在开发库，`upgrade → downgrade -1 → upgrade` 往返通过，`alembic check` exit 0。**不包含任何业务逻辑** |
 | §18 **D17–D19**（T3 的三项口径） | ✅ **已定**（2026-10-26）：会话服务不拥有事务边界 / `user_agent` 按字符截断到 255 / `purge_expired` 的保留期必填无默认值。见 **§18.7** |
-| §18 **D20**（§7.2 过期收尾 vs §15.1 A 方案） | ⚠️ **未裁决，但不阻塞 T3**：T3 的 `resolve` 取"纯读"，与更严的 A 方案一致。**T7 接线前必须二选一**，见 **§18.7** |
-| T3（会话服务） | ✅ **已完成**：`app/services/session_service.py`（`issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired`）+ `tests/test_session_service.py`。令牌 43 字符 base64url、库里只存 32 字节 `SHA-256`、四判据在 SQL 里、`resolve` 纯读不续期。⚠️ **`renew` 包装函数按本轮范围未写**，由 T7 直接调用 `renew_last_seen`（§15.1 勾选状态已更新） |
+| §18 **D20**（§7.2 过期收尾 vs §15.1 A 方案） | ✅ **已裁决（2026-10-26）= 方案①「保持纯读」**：`resolve` 与会话身份解析分支零写入；续期是会话解析中唯一的会话写入点；过期会话的审计缺口**用查询发现**（不写 `revoked_at`）。**方案①+ 未批准**（需调度器，见 §19 与 §18.7）。代码自 T3 起即按此实现，T7 未改变这一点 |
+| **P-1**（`session_service.renew` 的阶段归属） | ✅ **已裁决**（2026-10-26）：**移至 T7**。T3 不补该函数，也不补用于转发包装的测试。属**阶段划分的修订**，不是取消或降级续期功能 |
+| T3（会话服务） | ✅ **已完成并已提交（`2990624`）**：`app/services/session_service.py` 的 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` + `tests/test_session_service.py`。令牌 43 字符 base64url、库里只存 32 字节 `SHA-256`、四判据在 SQL 里、`resolve` 纯读不续期。**`renew` 包装函数按 P-1 裁决移交 T7**：T3 既无该函数，也无转发测试（§15.1 的 T7 五项清单） |
+| **D21–D27**（T4 开工前的阶段边界） | ✅ **已裁决**（2026-10-26）：`csrf_token` 归 T8a / 错误码用 `AppError` 内联 / 事务归用例级服务 / Cookie 单字段派生 + 生产守卫 / T4 最小 `Origin` / 端点阶段归属 / `display_name` 口径。见 **§18.8** |
+| **D28**（`SESSION_*` 属规划未实现） | ✅ **已确认**（2026-10-26 第七轮补编号，内容不变）：`SESSION_IDLE_TIMEOUT` / `SESSION_ABSOLUTE_TIMEOUT` **当前都不存在**，超时取值为 `session_service` 模块常量 7 天 / 30 天；本轮不制造"常量 + 配置"双源。见 **§17** 与 **§18.9** |
+| `D-A`～`D-H` 的落盘对照 | ✅ **已建立**（2026-10-26 第七轮）：八条原裁决与 D21–D28 的对应关系、以及本轮补齐的三处缺口（§9.1 旧配置名 / §19.2 `/items` 窗口 / §6.4 `diag.constraint_name`）。见 **§18.9** |
+| **D29–D30**（2026-10-27 第八轮） | ✅ **D29 已定**：`list_active_sessions(limit < 1)` 抛 `ValueError`（内部入参校验，与 `security` 闸门的 `ConfigurationError` **并存、不统一**；此前文档无任何规定，D29 是首个口径）。🟡 **D30 仅登记、未裁决**：`app/services/identity.py → app/api/cookies.py` 的分层债务，**待人工决策**，本轮不重构、不改导入路径。见 **§18.10** |
+| T4（注册与登录路由） | ⚠️ **代码已写、未提交、未获提交授权**：四个产出文件存在于工作区（19:07），321 项测试通过（**那是 Round 16 的基线**，现为 389 项，见下方 T5/T7 行）；**Round 16 已完成 D-A～D-H 逐条契约核对**（结论见审核报告：5 条符合、3 项低严重度偏离待人工确认），但**尚无人工复核、未 `commit`、未 `push`**。范围仍为 `POST /auth/register` + `POST /auth/login`（+ 最小 `Origin`）。**代码存在与自动化核对通过均不等同于已验收**；对照见 §18.9 |
+| T5（统一错误类 + 哈希并发闸门） | ✅ **已实现、未提交**：7 个错误类（`InvalidCredentials` / `EmailTaken` / `OriginNotAllowed` + 4 个**只定义**的 CSRF/限流类），`code` / 状态码 / `message` 与 T4 内联**逐字一致**；`auth_hash_concurrency`（默认 4、范围 1–4、**构造期**校验）+ 进程内 `threading.BoundedSemaphore` **已接线**到 `hash_password` / `verify_password` / `dummy_verify`；`max_age_for` 的 `- issued_at` 改为 `- now`（修掉使 `min()` 失效的缺陷）。测试 **354 passed**（321 + 33）。**未 `commit`**。⚠️ §15 的 T5 行还列了 E1/E2 的 spy 断言与 §10.5 的 A1–A5，**尚未做** —— T4 已把**行为**做到位，升级成 spy 级断言属独立的测试加固轮次 |
+| T6（限流） | ✅ **已实现、未提交（2026-10-27，Round 21）**：`app/services/rate_limit.py`（`RateLimiter` 协议 + `MemoryRateLimiter`，滑动窗口 + 指数退避，**时钟注入**）、`deps` 的四个限流依赖（全局 IP / 注册 IP / 登录 IP+账号 / `/auth/csrf` 会话）、`rate_limit_key()` 唯一 key 构造；策略与 §11.3 逐条一致。新增 **26** 项测试。**登录成功清零**已按 §11.4 第 6 行对齐（Round 22 更正 Round 21 的相反实现）。⚠️ **边界：单实例、单 worker**（D12），多 worker 下计数不共享，**不得声称多实例有效**。见 §15 的 T6 行与 `docs/reports/2026-10-27-phase3-t6-t8a-rate-limit-and-csrf.md` |
+| T7（身份接入 + 两个只读端点） | ⚠️ **已实现、未提交；验收"有条件接受"**：① **主要实现已完成** —— `resolve_user_context(request, session)` 会话优先（有 Cookie 但无效 → 401，**不回落**开发身份；空值也算"带了"）、Cookie 名由 `cookie_secure` 派生且**只认当前环境那一个**、`UserContext.session_id`（`authenticated` 必须有、开发身份不得有，构造期校验）、`session_service.renew` 纯委托、`GET /auth/me`（完整邮箱）、`GET /auth/sessions`（B-1～B-4），两个端点均 `Cache-Control: no-store`；`auth_mode` 仍两值、请求级来源记入 `ctx.origin`。② **自动化测试**：全量 **389 passed**；`ruff check` 通过、本轮触及文件的 `ruff format --check` 通过、`git diff --check` 退出码 0。③ **验收结论：有条件接受，仍有专项测试缺口** —— 未覆盖并发续期（6 请求）、撤销与续期竞态、端点级 50 条上限、"401 时 `last_seen_at` 不变"的显式断言（§16.3）。**"测试通过"不等于"所有验收场景已覆盖"**。④ **工作区：未 `commit`、未 `push`**（暂存区为空）。⑤ **T6 仍未启动、T8a / T8b 仍未启动**。证据：`docs/reports/2026-10-26-phase3-t7-identity-and-sessions.md`（实现）、`2026-10-27-phase3-t7-acceptance-audit.md`（审计）、`2026-10-27-phase3-t7-test-evidence.md`（补测） |
+| T8a（CSRF 基础设施） | ✅ **已实现、未提交（2026-10-27，Round 21）**：`app/core/csrf.py`（HMAC-SHA256 / 12h TTL / 时钟可注入）、`deps.require_origin`（T4 那份逐字搬迁，D25）+ `require_csrf`、`GET /auth/csrf`、register/login 响应补 `csrf_token`、`/items` 写路由挂载、CORS `allow_headers` 收敛 + `Vary: Origin`。新增 **42** 项测试。**§19.2 的 `/items` 无保护窗口由此关闭**。见 §15 的 T8a 行与 §19.2 |
+| T8b（受保护写端点） | ✅ **已实现、未提交（2026-10-27，Round 22）**：`POST /auth/logout`（幂等 204 + 清 Cookie）、`DELETE /auth/sessions/{id}`（他人/不存在/已撤销 → 404）、`POST /auth/password`（校验当前密码 → 更新 `secret_hash` → `revoke_others` 保留当前会话，响应 `{revoked_sessions}`）。三者事务均由 `auth_service` 提交（D23），路由零 `commit`。新增 **19** 项测试；全量 **476 项通过**，`ruff check` / 触及文件 `format --check` / `git diff --check` 均通过。**一处语义待复核**：`DELETE` 的撤销原因用 `admin`（沿用本轮任务说明），而 §6.3 对 `admin` 的定义是"被管理员踢掉"，自删设备更贴切的值是 `logout` |
+| T9（审计与日志脱敏） | ✅ **已实现、未提交（2026-10-28，Round 23）**：`app/core/redact.py`（唯一规则表 + 出站过滤器）、`app/core/audit.py`（§12 六事件 + 五个成因事件、签名不收凭据）、`core/logging.py` 接线、`core/middleware.py` 明确不记头、`session_service.describe_rejection()`（401 成因，与 `resolve` 互补集）、403/429 成因落在 `deps`。新增 **36** 项测试，全量 **512 项通过**。⚠️ `user.deleted` 无生产者（Phase 3 无删号端点）。见 §12 / §12.1 / §12.3 |
+| **T10（测试矩阵补全）** | ✅ **已实现、未提交（2026-10-28，Round 24）**：新增 `apps/api/tests/test_session_concurrency.py`（537 行 / 5 项 —— 并发续期 2、撤销 × 续期 3），`test_auth_sessions.py` +1（端点级 60 条真实会话 → 恰好 50），`test_auth_write_endpoints.py` +2（CSRF 失败 × 续期：阳性 + 阴性对照）。**业务代码一行未改**；全量 **520 项通过**；变异 **6/6 KILLED**、sha256 逐字节还原。并发夹具 = 独立 schema + `LIKE public.sessions INCLUDING ALL` + `search_path` + 触发器精确计数（见 §16.3）。Round 25 又按 F1/F2/F3 落地了"文档两条 + 测试一行"（§16.3 措辞、§15.1 已知特性、上限断言改字面量 50）。见 `docs/reports/2026-10-28-phase3-t10-test-matrix.md` |
 
-**下一步**：按 §15 的 T1 → T10 顺序实施，每个任务完成后跑全量测试（当前基线 **272 项** = 214 + 58）并**单独提交**，不推送。T3 的实现是一笔独立提交。**T4 可以开工**，但 T7 接线前必须先裁决 **D20** —— 那是唯一一处"文档两节互相矛盾"的地方。
+**准入规则（T4 与 T7 曾分开判定；两项前置现均已满足）**：
 
-**仍阻塞 T7、但不阻塞 T4 的事项**：**D20**。它决定"过期的会话由谁写成 `revoked_at`"，以及 T7 的 `resolve_user_context` 里能不能有第二个写入。
+- **T4 准入**：需**单独确认**实施范围、权限与安全边界、测试要求及其他必要前置条件。**D20 已于 2026-10-26 裁决为方案①，本就不构成 T4 的阻塞项** —— T4 的实现范围不依赖它（只用 `issue` / `hash_session_token` / 纯读的 `resolve`，不碰 `renew`、不写 `last_seen_at`、不写 `revoked_at`）。
+- **T7 准入**：原本要求"D20 的最终决策 + `renew` 包装接线一并收口"。**两项均已完成** —— D20 = ①（2026-10-26）、`renew` 委托与 §15.1 五项（2026-10-27 逐项登记），因此准入条件已满足，T7 已实现（**未提交**，见上表）。
+- **T4 的"未获准开工"是 Round 16 之前的准入状态**：**2026-10-27 更正** —— T4 已实现并有契约核对记录，T5、T7 也已在其之上落地，但**三者都未 `commit`**。本文档**仍不把任何任务记为"已提交/已验收"**：T7 记的是"有条件接受"（上表②③）。**§18.8 的设计裁决只消除阶段倒置，不构成任何开工或提交授权。**
+
+**下一步（2026-10-28，Round 25 更新）**：实际执行顺序是 **T4 → T5 → T7 → T6 → T8a → T8b → T9 → T10**（T6 曾被跳过，Round 21 补齐；T10 于 Round 24 完成）。**§15 列出的十个任务已全部落地，没有下一个任务**。当前基线 **520 项**（2026-10-28 实测；沿革见 §16.5）。⚠️ **剩下的唯一动作是提交，而提交需要用户单独授权** —— 截至本行，T4–T10 的代码与文档**全部仍未 `commit`**（HEAD 仍是 `2990624` = T3），暂存区为空。**已提交 / 未提交 / 未验收的分界见本文档末尾的「Phase 3 最终状态」表**。
+
+**本次（2026-10-26 第六轮）修订只改文档口径**：① `renew` 从 T3 移到 T7（P-1）；② T4 缩为注册/登录，`/auth/csrf` 与 `csrf_token` 移入 T8a，T8 拆成 T8a/T8b；③ 事务所有权、Cookie 配置、`Origin` 时序与端点归属按 D21–D27 统一。**不改变 T3 的代码与测试**（提交 `2990624` 保持原样），**不改 `config.py`**。**该轮结束时 D20 仍未裁决**；后续轮次已于 2026-10-26 裁决为方案①，见 §18.7 与上表。
+
+**D20 的影响面只到 T7**（**已裁决，2026-10-27 追记**）：它决定"过期的会话由谁写成 `revoked_at`"以及 T7 的 `resolve_user_context` 里能不能有第二个会话写入；裁决结果是①，因此**没有**这第二个写入（§18.7）。
+
+**本次（2026-10-26 第七轮）修订同样只改文档**：按 `D-A`～`D-H` 逐条复核，补齐三处缺口（§9.1 的 `COOKIE_SECURE` → `cookie_secure`、§19.2 的 `/items` 无 CSRF 保护窗口、§6.4 的 `diag.constraint_name` 读取要求），并在 §18.9 建立 `D-A`～`D-H` 与 D21–D28 的对照。**未修改**任何代码、测试、配置、迁移或依赖；**未** `commit`、**未** `push`。该轮末尾写的"D20 仍未裁决"同样是当时状态，现已被 2026-10-26 的裁决取代（§18.7）。
+
+**本次（2026-10-27 第八轮）修订：T7 验收后的文档同步** —— 只改本文档；未改任何代码 / 测试 / 配置 / 迁移 / 依赖，未 `commit`、未 `push`，未更新 `state.txt`。六组改动：① §7.2 的"过期后的收尾"行按 **D20 = ①** 改为"不写 `revoked_at` / `revoked_reason`"；② §14 的 `/auth/me`、`/auth/sessions` 字段与四项未定项改为"**已裁决（B-1～B-5）**"并保留裁决来源；③ §15 的 T7 行、§15.1 的五项清单登记实现状态（**第三项按"会话分支 / 开发身份分支"精确化**，开发身份首次初始化的幂等 `INSERT` 明确不属会话续期写入）；④ §16.1 的"待补"注改为已覆盖/未覆盖清单，§16.3 的 8 个场景逐项标注覆盖状态并区分**单元 / 服务层 / 端点级**；⑤ §17 的配置项改为"**已实现 2 项**（`cookie_secure`、`auth_hash_concurrency`）、**规划 2 项**（`SESSION_*`）"；⑥ §18.7 的 **D20 改为已裁决**、新增 **§18.10** 记录 **D29**（`limit < 1` → `ValueError`）与 **D30**（`services → api` 分层债务，待人工决策）、§19 追加"**①+ 未批准**"待办、§20 的 D20 与 T5/T6/T7 状态、准入规则与基线同步。
+
+**本次（2026-10-27 第九轮，Round 22）修订：T6 / T8a / T8b 落地后的状态同步** —— 只改本文档；未改任何代码 / 测试 / 配置 / 迁移 / 依赖，未 `commit`、未 `push`，未更新 `state.txt`。五组改动：
+
+1. **§15 的 T6 / T8a / T8b 三行**：从"待做"改为"✅ 已完成（2026-10-27，**已实现、未提交**）"，逐项写清产出文件、挂载点与新增测试数（26 / 42 / 19）。
+2. **§19.2**：`/items` 写操作的无保护窗口标注为**已关闭**，写明关闭动作、两条互补证据（403 与 201）、以及"当时代码未提交、HEAD 仍 `2990624`"这一事实 —— 原文与三个接受前提**保留不删**。
+3. **§11.4**：确认"登录成功清零"是文档口径，并记录实现已对齐（`attempt.reset()` + 对应用例），同时说明 Round 21 的任务说明曾与本节冲突、以本节为准。
+4. **§20 状态表**：T6 与 T8a/T8b 两行更新为已实现未提交；"下一步"改为 **T9 → T10**，基线改 **476 项**，并注明 T4–T8b **全部仍未 `commit`**。
+5. **§11.4 的风险段与 §16 的缺口清单**保持不变 —— 本文档**不把"测试通过"写成"所有验收场景已覆盖"**。
+
+**本轮新增的两处"不擅自拍板"记录**：`DELETE /auth/sessions/{id}` 的 `revoked_reason='admin'` 按任务说明实现，但语义更贴切的值是 `logout`（`SESSION_DELETE_REASON` 常量，一行可改）；`POST /auth/password` 的响应体定为 `{revoked_sessions}`（§13 U11「需在响应里明确告知」），此前 §14 表未规定其形状。
+
+**本次（2026-10-28 第十轮，Round 23）修订：T9 落地 + 两项裁决落盘** —— 只改本文档；未改任何代码 / 测试 / 配置 / 迁移 / 依赖，未 `commit`、未 `push`，未更新 `state.txt`。五组改动：
+
+1. **§6.3**：`DELETE /auth/sessions/{id}` 的撤销原因定为 **`logout`**（`admin` 的语义是“被管理员踢掉”），并写明“将来如需区分『退出当前设备』与『删掉其他设备』，须新增枚举值（如 `device_deleted`）并配 CHECK 约束迁移”。
+2. **§14**：`POST /auth/password` 补响应形状 **`200 {revoked_sessions: N}`** 与理由（§13 U11「需在响应里明确告知」，204 无法告知）；`DELETE /auth/sessions/{id}` 补“撤销原因记 `logout`”。
+3. **§12**：六个事件与 `app/core/audit.py` 的逐条对应表、两个“没有发明的事件”（注册 / 改密被拒），以及“签名里根本没有凭据参数”这条结构性保证。
+4. **§12.1**：`redact()` 的三层防线、四类形态、三条容易写错的细节（PHC 必须排在令牌规则之前、邮箱正则刻意不含 `/` 与 `:`、过滤器覆盖不到异常堆栈）—— **不假装过滤器兜住一切**。
+5. **新增 §12.3**：401/403/429 的成因事件表（`auth.session.rejected` / `auth.context.missing` / `http.origin.rejected` / `http.csrf.rejected` / `rate_limited`）与三条实现约束（失败路径上的第二条查询、两份判据必须互为补集、响应体一个字段都不改）。**§15 的 T9 行**改为已完成并注明实际依赖是 `{T7, T8a}`；**§20** 新增 T9 行、“下一步”改为 **T10**、基线改 **512**。
+
+**关于上一轮那项待裁决**：Round 22 报告里挂起的“`DELETE` 用 `admin` 是否合适”，本轮按裁决改为 `logout` 并落进 §6.3 —— 这是对 §15 T8b 行的**修正**，不是新决策。另一项裁决（`password` 的响应形状）按“保持 200 + 响应体”写进 §14，未改实现。
+
+**本次（2026-10-28 第十一轮，Round 25）修订：F1 / F2 / F3 裁决落地 + 收尾同步** —— 只改本文档与**一行测试断言**；未改业务代码、未建迁移、未改 `.env`、未加依赖，未 `commit`、未 `push`。五组改动：
+
+1. **§16.3 的 CSRF 行**（**F1 裁决 = A：改文档、不改代码**）：断言列由"不续期（`last_seen_at` 不变、无 `Set-Cookie`）"改写为"**仍续期、但不下发 `Set-Cookie`**"，覆盖状态 ⏸ → ✅，并在本节末补 F1 说明（依赖顺序是成因、为什么改代码不能满足原文、以及已承认的后果）。
+2. **§15.1 新增「已知特性」**（**F2 裁决 = 写文档、不改代码**）：续期落败方把该行 tuple lock 持有到事务结束 → 同一会话的 n 个并发请求在解析阶段按请求时长串行；生产靠 `get_db_session.finally` 的 `close()` 释放；若将来要并发化，评估在落败分支加 `rollback()`（会改 D8 / §15.1 的"命中 0 行 → 什么都不做"契约）。
+3. **§16.3 的并发行与竞态行**：❌ → ✅，写明用例名与判据（真实事务 + 人为行锁窗口 + 触发器精确计数）；"一句话结论"同步改写，并**明确唯一剩下的间接证据是"401 时 `last_seen_at` 不变"**。
+4. **§16.1 的"未覆盖"注**、**§16.5 的基线沿革**（214 → 272 → 321 → 354 → 389 → 476 → 512 → **520**）、**§20 的 T10 行与"下一步"**同步；**F3** 把 `test_session_service.py::test_list_active_sessions_is_capped_at_fifty` 的期望值从 `ACTIVE_SESSION_LIMIT` 改为**字面量 50**（原先的断言自指：把常量改成 100 它照样绿）。改后 M3 变异**同时打红**服务层与端点级两条。
+5. **新增本文档末尾的「Phase 3 最终状态」**，把"已提交"与"已实现、未提交、未验收"分开列 —— **不写"Phase 3 已完成"**。
+
+**剩余缺口（截至 2026-10-28，Round 25）**：~~并发续期（6 请求）~~、~~撤销与续期竞态~~、~~端点级 50 条上限~~（三项已于 T10 补齐，见 §16.3）；**401 时"`last_seen_at` 逐字节不变"仍是间接证据**；§15 的 T5 行所列 E1/E2 spy 断言与 §10.5 的 A1–A5 未做；`services → api` 分层债务（D30）待决策；D20 的"①+"未批准；`user.deleted` 事件无生产者（Phase 3 无删号端点）；~~**T6 限流未启动**~~（已于 Round 21 落地，见 §15 的 T6 行）。
+
+---
+
+## Phase 3 最终状态（2026-10-28，Round 25）
+
+> **这句必须放在表格前面**：Phase 3 的**十项任务全部落地**，但**没有一项可以记为"已验收"** ——
+> T4–T10 的代码与本文档**全部只存在于工作区**（HEAD 仍是 `2990624` = T3，暂存区为空），
+> 一次误操作就会丢掉 520 个测试与 20 万字节文档。
+> **"测试全绿"、"已提交"、"已验收"是三件不同的事**，本表刻意分开写。
+
+### A. 已提交（进入 git 历史）
+
+| 任务 | 内容 | 提交 |
+|---|---|---|
+| **T1** | 依赖、密码哈希（`app/core/security.py`）、邮箱工具（`app/core/email.py`）与对应测试 | 早于 `2990624` |
+| **T2** | `auth_identities` / `sessions` 模型 + 迁移 `af37d9912ee1`（往返已验证） | 早于 `2990624` |
+| **T3** | 会话服务 `issue` / `resolve` / `revoke` / `revoke_others` / `purge_expired` + `test_session_service.py` | **`2990624`** |
+
+### B. 已实现、未提交、未验收（只存在于工作区）
+
+| 任务 | 产出 | 本轮状态 / 证据 |
+|---|---|---|
+| **T4** | `auth_service` / `schemas/auth` / `routes/auth`（注册、登录 + 最小 `Origin`） | 契约核对：5 条符合、3 项低严重度偏离待人工确认 |
+| **T5** | 7 个错误类、`AUTH_HASH_CONCURRENCY`(1–4) + 进程内信号量 | `test_hash_concurrency.py`；E1/E2 spy 未做 |
+| **T6** | `rate_limit.py` + 4 个限流依赖（全局/注册/登录/CSRF） | **单实例单 worker**（D12），不得声称多实例有效 |
+| **T7** | `resolve_user_context`、`UserContext.session_id`、`/auth/me`、`/auth/sessions` | 验收"**有条件接受**"；三项测试缺口已由 T10 补齐 |
+| **T8a** | `csrf.py`、`require_origin` / `require_csrf`、`GET /auth/csrf`、CORS 收敛 | §19.2 的 `/items` 无保护窗口已关闭 |
+| **T8b** | `POST /auth/logout`、`DELETE /auth/sessions/{id}`、`POST /auth/password` | 21 项端点级用例 |
+| **T9** | `redact.py`、`audit.py`、`describe_rejection()`、403/429 成因 | 15/15 变异 KILLED |
+| **T10** | 并发 / 竞态 / 端点级上限 / CSRF × 续期 四组测试 | 6/6 变异 KILLED，**520 passed** |
+
+### C. 进入"已验收"之前必须做的事
+
+1. **提交**（需用户**单独授权**）：HEAD 前移之后，T4–T10 才有资格谈"落地"；本文档不预告提交方式。
+2. **人工复核**：T4 的 3 项偏离、T7 的"有条件接受"、D30 的分层债务、D20 的"①+"（未批准）。
+3. **补证据**：401 时 `last_seen_at` 不变（现为间接）、§15 T5 行的 E1/E2 spy 与 §10.5 的 A1–A5、`user.deleted` 的生产者。
+4. **上线前**（§19 / D7）：固定域名 + TLS + `COOKIE_SECURE=true` + CORS 换真实域名 + 限流换 Redis（多实例）。Phase 3 只在 `localhost` 验证过，**不是**"已在公网安全运行"。
+
+**因此：不得写"Phase 3 已完成"或"Phase 3 已交付"。** 当前准确的说法是：
+**功能面（T1–T9）与矩阵面（T10）均已落地，代码与文档待提交、待验收。**

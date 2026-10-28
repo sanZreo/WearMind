@@ -2,6 +2,10 @@
 
 安全要点：
 - 归属永远来自 `get_user_context`，路由体里没有任何 user_id 入参；
+- **写操作**（POST/PATCH/DELETE）按 §9.6 要求 `Origin`（缺失/不在白名单 → 403）
+  与 `X-CSRF-Token`（**仅当解析出有效会话时**；开发身份没有会话，令牌无从绑定），
+  由 `app/api/deps.py` 的两个依赖统一施加，不落到每个路由体里。2026-10-27（T8a）
+  起这层才存在 —— 在此之前是 §19.2 记录的「T4→T8a 无保护窗口」；
 - 查询他人衣物与查询不存在的衣物返回**完全相同**的 404，不泄露资源存在性；
 - 不把异常、SQL 或连接串写进响应（由 `app/core/errors.py` 统一兜底）。
 """
@@ -10,9 +14,9 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query, Response, status
+from fastapi import APIRouter, Depends, Path, Query, Response, status
 
-from app.api.deps import ItemRepositoryDep
+from app.api.deps import ItemRepositoryDep, require_csrf, require_origin
 from app.api.v1.schemas.item import ItemCreate, ItemListResponse, ItemRead, ItemUpdate
 from app.core.errors import NotFoundError
 
@@ -39,6 +43,7 @@ def _not_found() -> NotFoundError:
         "为**当前用户**创建衣物。归属由服务端身份上下文决定，"
         "请求体中出现 user_id / id 等未声明字段会被 422 拒绝。"
     ),
+    dependencies=[Depends(require_origin), Depends(require_csrf)],
 )
 def create_item(payload: ItemCreate, repo: ItemRepositoryDep) -> ItemRead:
     item = repo.create_item(
@@ -92,6 +97,7 @@ def get_item(item_id: ItemIdPath, repo: ItemRepositoryDep) -> ItemRead:
         "`color` / `image_ref` 传 `null` 表示清空；`name` / `category` 不允许显式 null。"
     ),
     responses={404: {"description": "衣物不存在或不属于当前用户"}},
+    dependencies=[Depends(require_origin), Depends(require_csrf)],
 )
 def update_item(payload: ItemUpdate, item_id: ItemIdPath, repo: ItemRepositoryDep) -> ItemRead:
     data = payload.model_dump(exclude_unset=True)
@@ -111,6 +117,7 @@ def update_item(payload: ItemUpdate, item_id: ItemIdPath, repo: ItemRepositoryDe
     summary="删除衣物",
     description="删除成功返回 204 且无响应体；衣物不存在或不属于当前用户返回 404。",
     responses={404: {"description": "衣物不存在或不属于当前用户"}},
+    dependencies=[Depends(require_origin), Depends(require_csrf)],
 )
 def delete_item(item_id: ItemIdPath, repo: ItemRepositoryDep) -> Response:
     if not repo.delete_item(item_id):
