@@ -1,4 +1,4 @@
-"""密码哈希、密码策略与邮箱工具（T1）。
+"""密码哈希、密码策略与邮箱工具（T1 / T5 扩充）。
 
 设计依据：`docs/design/phase3-auth-design.md` §8 / §8.1（密码）与 §6.4（邮箱）。
 
@@ -31,13 +31,15 @@
 from __future__ import annotations
 
 import string
+import threading
 from typing import Any, Final
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from argon2.low_level import Type
 
-from app.core.errors import AppError
+from app.core.config import get_settings
+from app.core.errors import AppError, ConfigurationError
 
 # --- Argon2id 参数（唯一来源；改这里就等于改策略）----------------------------
 TIME_COST: Final = 3
@@ -80,8 +82,68 @@ _hasher: Final = PasswordHasher(
 # 假校验用的固定口令与其 PHC 串。**在导入时算一次而不是首次调用时算**：
 # 若懒加载，第一个到达的登录请求会额外付出一次 hash 的耗时，
 # 恰好就是攻击者第一次探测时所观察到的那个样本。
+# 这一次计算**刻意不经过下面的并发闸门**：导入期是单线程的，没有并发可限，
+# 而去读配置只会让"配置写错"变成 import 失败。
 _DUMMY_PASSWORD: Final = "wearmind timing-equalization placeholder, never a real user password"
 _DUMMY_PHC: Final = _hasher.hash(_DUMMY_PASSWORD)
+
+
+# --- 哈希并发闸门（§8.3 / 裁决 D11）-----------------------------------------
+# 每一路 Argon2 峰值约占 64 MiB。`auth_hash_concurrency` 是**实测出来的资源边界**，
+# 不是调优旋钮；它的职责是让"同时有多少个哈希在跑"这件事有一个硬上限，
+# 从而把进程峰值内存钉在 §8.1 的 25% 以内。
+
+_HASH_GATE_LOCK: Final = threading.Lock()
+_hash_gate: threading.BoundedSemaphore | None = None
+
+
+def _hash_gate_semaphore() -> threading.BoundedSemaphore:
+    """按 `auth_hash_concurrency` 限制同时执行的 Argon2 数量（进程内单例）。
+
+    **为什么是 `threading` 而不是 `asyncio`**：Argon2 是同步的 CPU/内存密集调用，
+    这段代码里没有任何 `await` 点。把 `asyncio.Semaphore` 套在同步调用外面，
+    事件循环会在哈希期间被整段阻塞 —— 信号量拿不到第二个协程来比较，
+    限制**完全失效**。同步代码只能用同步原语。
+
+    **为什么懒建**：`get_settings()` 会读 `.env`。放到导入期会让"配置写错"
+    表现为 import 崩掉，而不是启动时一条能读懂的报错；懒建只在第一次哈希时
+    付一次构造代价。
+
+    **边界（必须知道）**：这是**进程内**限制。uvicorn 起 N 个 worker 就是
+    N × 上限，不构成全局并发控制 —— 与 §11 的限流同一个假设，不假装更强。
+    """
+    global _hash_gate
+
+    gate = _hash_gate
+    if gate is not None:
+        return gate
+
+    with _HASH_GATE_LOCK:
+        if _hash_gate is None:
+            limit = get_settings().auth_hash_concurrency
+            if limit < 1:
+                # 标准库**不会**拒绝 0：`BoundedSemaphore(0)` 构造成功，只是
+                # `acquire()` 永久阻塞。若这里放过去，得到的是一个"所有哈希请求
+                # 静默挂死、进程看着还活着"的状态 —— 比构造期崩溃难查一个数量级。
+                # 配置校验（`Settings` 的 field_validator）是第一道防线，这是第二道：
+                # 它防的是有人用 `model_construct` 之类绕过校验、或将来换配置来源。
+                raise ConfigurationError(
+                    f"AUTH_HASH_CONCURRENCY 必须 ≥ 1（当前 {limit}）："
+                    "容量为 0 的信号量会让每次哈希永久阻塞"
+                )
+            _hash_gate = threading.BoundedSemaphore(limit)
+        return _hash_gate
+
+
+def reset_hash_gate() -> None:
+    """丢弃缓存的信号量，下次哈希时按当前配置重建。
+
+    测试用它让 `AUTH_HASH_CONCURRENCY` 的改动立刻生效。**不要在请求处理中调用**：
+    正在闸门内等待的线程仍持有旧信号量的计数，重建会让上限短暂翻倍。
+    """
+    global _hash_gate
+    with _HASH_GATE_LOCK:
+        _hash_gate = None
 
 
 class PasswordPolicyError(AppError):
@@ -120,7 +182,8 @@ def hash_password(password: str) -> str:
     写入路径（注册 / 改密）必须先过策略，所以在入口处校验一次。
     """
     validate_password(password)
-    return _hasher.hash(password)
+    with _hash_gate_semaphore():
+        return _hasher.hash(password)
 
 
 def verify_password(password: str, phc: str) -> tuple[bool, bool]:
@@ -133,7 +196,8 @@ def verify_password(password: str, phc: str) -> tuple[bool, bool]:
     若在此处拦截，他们会永远登录不进来。
     """
     try:
-        _hasher.verify(phc, password)
+        with _hash_gate_semaphore():
+            _hasher.verify(phc, password)
     except (VerificationError, InvalidHashError):
         # 不匹配、哈希损坏、字段被截断，对外都是「不是这个口令」，
         # 由调用方统一映射成 401 invalid_credentials（§10）。
@@ -157,7 +221,8 @@ def dummy_verify() -> None:
     它的唯一作用就是消耗等量的 CPU 与内存，抹平「响应快 = 账号不存在」（U9）。
     """
     try:
-        _hasher.verify(_DUMMY_PHC, _DUMMY_PASSWORD)
+        with _hash_gate_semaphore():
+            _hasher.verify(_DUMMY_PHC, _DUMMY_PASSWORD)
     except VerificationError:  # pragma: no cover - 常量正确时不可能触发
         # 真出现只可能是参数被改动却没重新生成常量；不把异常抛给登录路径，
         # 由 test_dummy_verify_costs_the_same_order_of_magnitude_as_real_verify 拦住退化。

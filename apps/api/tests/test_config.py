@@ -54,3 +54,23 @@ def test_valid_database_url_accepted():
 def test_cors_origins_parsed():
     s = _settings(cors_origins="http://localhost:3000, http://127.0.0.1:3000 ")
     assert s.cors_origin_list == ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+
+def test_production_rejects_insecure_session_cookie():
+    """生产环境 `COOKIE_SECURE=false` 必须是**启动失败**，不能只是一条警告（§9.1 / D24）。
+
+    警告在生产日志里等于没发生，后果是会话令牌以明文走 HTTP —— 一次误部署就足够。
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        _settings(app_env="production", cookie_secure=False)
+    assert "COOKIE_SECURE" in str(excinfo.value)
+
+
+def test_production_accepts_secure_session_cookie():
+    s = _settings(app_env="production", cookie_secure=True)
+    assert s.cookie_secure is True
+
+
+def test_development_defaults_to_insecure_cookie():
+    """开发环境是 http://localhost，`Secure` 会让浏览器直接不存这个 Cookie。"""
+    assert _settings().cookie_secure is False

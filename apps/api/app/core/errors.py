@@ -86,6 +86,91 @@ class DatabaseUnavailable(AppError):
     message = "数据库不可用"
 
 
+# --- 认证相关（§10 错误码表；T5 抽取，D22）----------------------------------
+# 抽取前它们是 `auth_service.py` / `routes/auth.py` 里的内联 `AppError(...)`。
+# `code` / `status_code` / `message` **逐字保留**：§10.5 的 A2/A3 断言与前端映射
+# 都依赖这三个值，改一个空格就会静默漂移。
+
+
+class InvalidCredentials(AppError):
+    """登录失败的唯一对外形态（邮箱不存在 / 密码错 / 将来账号被禁用）。
+
+    刻意**不区分**成因：区分即等于提供账号枚举接口。两条失败路径的响应体
+    除 `request_id` 外必须逐字段相等（§10、§10.5）。
+    """
+
+    status_code = 401
+    code = "invalid_credentials"
+    message = "邮箱或密码不正确"
+
+
+class EmailTaken(AppError):
+    """注册时邮箱已存在。明确告知是 D3 的刻意取舍，不是泄漏。"""
+
+    status_code = 409
+    code = "email_taken"
+    message = "该邮箱已注册"
+
+
+class OriginNotAllowed(AppError):
+    """写请求的 `Origin` 缺失或不在白名单（§9.6）。
+
+    可以"说得清楚"：它不泄漏任何账号信息，且前端需要据此判断是配置问题
+    还是登录态问题（§10.1）。
+    """
+
+    status_code = 403
+    code = "origin_not_allowed"
+    message = "请求来源不被允许"
+
+
+# --- CSRF / 限流（T5 **只定义**，逻辑分别归 T8a 与 T6）----------------------
+# 现在定义它们的目的只有一个：让 T8a / T6 落地时不必再改错误契约，
+# 也避免各自临时拼 `AppError(code=...)` 而把文案写歪。
+# **本轮没有任何代码会抛出这四个类。**
+
+
+class CsrfTokenMissing(AppError):
+    """缺 `X-CSRF-Token`。403 而非 401 —— 前端按 403 去重取令牌（§9.6 规则 5）。"""
+
+    status_code = 403
+    code = "csrf_token_missing"
+    message = "缺少 CSRF 令牌"
+
+
+class CsrfTokenInvalid(AppError):
+    """令牌结构或签名不符（含"拿别的会话的令牌"）。"""
+
+    status_code = 403
+    code = "csrf_token_invalid"
+    message = "CSRF 令牌无效"
+
+
+class CsrfTokenExpired(AppError):
+    """令牌超过 12 小时窗口。单独一个码是刻意的：前端据此重取而非重试。"""
+
+    status_code = 403
+    code = "csrf_token_expired"
+    message = "CSRF 令牌已过期"
+
+
+class TooManyAttempts(AppError):
+    """触发限流（T6 使用）。
+
+    §10 要求该响应带 `Retry-After`。这里只承载"如何带上它"，不做任何计数或
+    判定 —— 限流策略与计数存放都在 T6。
+    """
+
+    status_code = 429
+    code = "too_many_attempts"
+    message = "请求过于频繁，请稍后再试"
+
+    def __init__(self, retry_after: int | None = None) -> None:
+        super().__init__(
+            headers={"Retry-After": str(retry_after)} if retry_after is not None else None
+        )
+
+
 def _body(code: str, message: str, details: Any = None) -> dict[str, Any]:
     return {
         "error": {

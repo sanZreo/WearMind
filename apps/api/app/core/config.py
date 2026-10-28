@@ -38,6 +38,13 @@ class PrivacyMode(StrEnum):
     cloud_ok = "cloud_ok"
 
 
+#: Argon2 并发上限的合法区间（§8.3 / 裁决 D11）。
+#: 这不是"调优参数"：每一路约 64 MiB，4 路 ≈ 最紧可用内存的 22%，正好卡在 §8.1
+#: 自定的 25% 上限内。上调必须重做本机可用内存与峰值 RSS 实测并由用户显式授权。
+AUTH_HASH_CONCURRENCY_MIN = 1
+AUTH_HASH_CONCURRENCY_MAX = 4
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env",),
@@ -59,6 +66,18 @@ class Settings(BaseSettings):
     # 空字符串 = 尚未配置。绝不设默认 DSN，避免"看起来连上了"。
     database_url: str = ""
     db_echo: bool = False
+
+    # ---- 会话 Cookie（§9.1 / 裁决 D24）----
+    # **唯一**一个 Cookie 配置项：`Secure` 与 **名字**都由它派生。
+    # 刻意不单独配"名字前缀"——两个字段迟早出现 `__Host-` + `Secure=False`
+    # 这种浏览器直接拒收的组合，而失败现象是"登录看似成功、下一个请求又 401"。
+    cookie_secure: bool = False
+
+    # ---- 认证 / 密码哈希并发（§8.3 / 裁决 D11）----
+    # 同时执行的 Argon2 运算数上限。D11 要求"配置与接线必须同时落地"：
+    # 只加这个字段而不让 `app/core/security.py` 真正受它约束，等于给了一个
+    # 看起来能调、实际不生效的旋钮 —— 那比没有更危险。
+    auth_hash_concurrency: int = 4
 
     # ---- 模型接入 ----
     llm_provider: LLMProviderName = LLMProviderName.online
@@ -112,7 +131,9 @@ class Settings(BaseSettings):
         try:
             return str(uuid.UUID(value))
         except ValueError as exc:
-            raise ValueError("DEV_USER_PUBLIC_ID 必须是合法 UUID（例如 xxxxxxxx-xxxx-4xxx-...）") from exc
+            raise ValueError(
+                "DEV_USER_PUBLIC_ID 必须是合法 UUID（例如 xxxxxxxx-xxxx-4xxx-...）"
+            ) from exc
 
     @model_validator(mode="after")
     def _guard_development_identity(self) -> Settings:
@@ -127,6 +148,34 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _guard_cookie_security(self) -> Settings:
+        """生产环境的会话 Cookie 必须是 `Secure`（§9.1 / D24）。
+
+        做成**启动期失败**而不是启动期警告：警告在生产日志里等于没发生，
+        而后果是会话令牌以明文走 HTTP —— 一次误部署就足够。
+        """
+        if self.app_env is AppEnv.production and not self.cookie_secure:
+            raise ValueError(
+                "生产环境必须设置 COOKIE_SECURE=true：会话 Cookie 不允许在明文 HTTP 上传输"
+            )
+        return self
+
+    @field_validator("auth_hash_concurrency")
+    @classmethod
+    def _validate_auth_hash_concurrency(cls, value: int) -> int:
+        """范围校验必须发生在**构造期**（§8.3）。
+
+        写成启动期失败而不是运行期检查：等第一个登录请求发现"上限是 20"时，
+        20 路 Argon2 可能已经把机器压到换页 —— 那时再报错只是记录事故。
+        """
+        if not AUTH_HASH_CONCURRENCY_MIN <= value <= AUTH_HASH_CONCURRENCY_MAX:
+            raise ValueError(
+                f"AUTH_HASH_CONCURRENCY 必须在 {AUTH_HASH_CONCURRENCY_MIN}–"
+                f"{AUTH_HASH_CONCURRENCY_MAX} 之间（当前 {value}）"
+            )
+        return value
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
@@ -137,7 +186,9 @@ class Settings(BaseSettings):
 
     @property
     def online_model_configured(self) -> bool:
-        return bool(self.online_model_provider and self.online_model_name and self.online_model_api_key)
+        return bool(
+            self.online_model_provider and self.online_model_name and self.online_model_api_key
+        )
 
     @property
     def development_identity_allowed(self) -> bool:
