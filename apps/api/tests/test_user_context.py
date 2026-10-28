@@ -21,6 +21,10 @@ from pydantic import ValidationError
 
 DEV_UUID = uuid.UUID("8f3a1c2e-0b7d-4e5f-9a61-2c4d8e7b1f30")
 
+#: `/items` 的写操作自 2026-10-27（T8a）起要求 `Origin`（§9.6）。下面三条用例测的是
+#: **身份来源**，请求必须是"合法写请求"，否则会先被 403 拦下，测出来的就不是身份。
+ORIGIN_HEADERS = {"Origin": "http://localhost:3000"}
+
 
 def _settings(**overrides) -> Settings:
     return Settings(_env_file=None, **overrides)
@@ -141,13 +145,19 @@ def test_development_user_is_created_once(db_session, monkeypatch):
     from app.models import User
     from app.services.identity import resolve_user_context
     from sqlalchemy import func, select
+    from starlette.requests import Request
 
     monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("DEV_USER_ENABLED", "true")
     monkeypatch.setenv("DEV_USER_PUBLIC_ID", str(DEV_UUID))
 
-    first = resolve_user_context(db_session)
-    second = resolve_user_context(db_session)
+    # T7 起签名多了一个 `request`（用于读 Cookie）。这里给一个**不带任何 Cookie**
+    # 的请求，走的正是"开发身份回落"那条分支。
+    def bare_request() -> Request:
+        return Request({"type": "http", "headers": []})
+
+    first = resolve_user_context(bare_request(), db_session)
+    second = resolve_user_context(bare_request(), db_session)
 
     assert first.user_id == second.user_id
     assert first.public_id == DEV_UUID
@@ -162,6 +172,9 @@ def test_production_request_is_rejected(api_client, monkeypatch):
     """非开发环境 + 无正式认证 → 401，绝不回退到开发身份。"""
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DEV_USER_ENABLED", "false")
+    # 生产配置现在要求 COOKIE_SECURE=true（§9.1 / D24：否则 Settings 构造期就拒绝启动）。
+    # 本用例测的是"生产环境不接受开发身份"，与 Cookie 无关，只是把环境补成合法生产配置。
+    monkeypatch.setenv("COOKIE_SECURE", "true")
 
     resp = api_client.get("/api/v1/items")
     assert resp.status_code == 401
@@ -172,13 +185,17 @@ def test_staging_request_is_rejected_even_with_flag_on(api_client, monkeypatch):
     monkeypatch.setenv("APP_ENV", "staging")
     monkeypatch.setenv("DEV_USER_ENABLED", "true")
 
-    resp = api_client.post("/api/v1/items", json={"name": "白衬衫", "category": "top"})
+    resp = api_client.post(
+        "/api/v1/items", json={"name": "白衬衫", "category": "top"}, headers=ORIGIN_HEADERS
+    )
     assert resp.status_code == 401
 
 
 def test_query_param_cannot_change_identity(api_client):
     """查询参数里的 user_id 只是被忽略的噪声，不参与身份判定。"""
-    api_client.post("/api/v1/items", json={"name": "我的衬衫", "category": "top"})
+    api_client.post(
+        "/api/v1/items", json={"name": "我的衬衫", "category": "top"}, headers=ORIGIN_HEADERS
+    )
 
     resp = api_client.get("/api/v1/items", params={"user_id": 999999})
     assert resp.status_code == 200
@@ -187,7 +204,9 @@ def test_query_param_cannot_change_identity(api_client):
 
 
 def test_header_cannot_change_identity(api_client):
-    api_client.post("/api/v1/items", json={"name": "我的衬衫", "category": "top"})
+    api_client.post(
+        "/api/v1/items", json={"name": "我的衬衫", "category": "top"}, headers=ORIGIN_HEADERS
+    )
 
     resp = api_client.get(
         "/api/v1/items",

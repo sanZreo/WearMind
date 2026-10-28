@@ -91,10 +91,11 @@ import string
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import func, insert, literal_column, select, text, update
+from sqlalchemy import case, func, insert, literal_column, select, text, update
 from sqlalchemy.orm import Session as DbSession
 
 from app.models.auth_session import REVOKED_REASONS, Session
+from app.services.session_renewal import renew_last_seen
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,23 @@ def issue(db: DbSession, *, user_id: int, user_agent: str | None = None) -> Issu
 # ---------------------------------------------------------------------------
 
 
+def _active_session_predicates() -> tuple[object, ...]:
+    """「这条会话仍然活跃」的三条件（§7.1 四判据里除令牌哈希外的全部）。
+
+    **必须是唯一一份定义**，由 `resolve` 与 `list_active_sessions` 共用。
+
+    理由不是省代码，而是防一类特定的事故：列表说"你有 3 个活跃设备"、其中 2 个
+    一用就 401 —— 用户的第一反应是"账号被盗了"。两份各写一遍的判据一定会漂移，
+    而漂移方向通常是"列表忘了排除过期行"（因为列表只查 `revoked_at IS NULL`
+    看起来就够了）。
+    """
+    return (
+        Session.revoked_at.is_(None),
+        Session.absolute_expires_at > func.now(),
+        Session.last_seen_at > _days_before_now(IDLE_TIMEOUT_DAYS),
+    )
+
+
 def resolve(db: DbSession, raw_token: str | None) -> ResolvedSession | None:
     """按原始令牌解析出有效会话；任何失败一律返回 `None`。
 
@@ -280,9 +298,7 @@ def resolve(db: DbSession, raw_token: str | None) -> ResolvedSession | None:
             Session.absolute_expires_at,
         ).where(
             Session.token_hash == hash_session_token(raw_token),
-            Session.revoked_at.is_(None),
-            Session.absolute_expires_at > func.now(),
-            Session.last_seen_at > _days_before_now(IDLE_TIMEOUT_DAYS),
+            *_active_session_predicates(),
         )
     ).first()
 
@@ -296,6 +312,160 @@ def resolve(db: DbSession, raw_token: str | None) -> ResolvedSession | None:
         last_seen_at=row.last_seen_at,
         absolute_expires_at=row.absolute_expires_at,
     )
+
+
+# ---------------------------------------------------------------------------
+# 拒绝成因（T9；**只进日志**，绝不进响应 —— §10）
+# ---------------------------------------------------------------------------
+
+#: `describe_rejection()` 的返回值。`unknown` 同时覆盖"格式不对"与"没这行"：
+#: 两者的区别对排障没有价值，而对攻击者有价值（格式探测）。
+REJECTION_UNKNOWN = "unknown"
+REJECTION_REVOKED = "revoked"
+REJECTION_ABSOLUTE_EXPIRED = "absolute_expired"
+REJECTION_IDLE_EXPIRED = "idle_expired"
+#: 按下面的判据看这是条**活跃**会话 —— 也就是说"本函数认为它没被拒"。
+#: 本函数只在 `resolve` 已经返回 `None` 的路径上被调用，所以在那里出现这个值，
+#: 说明两份判据已经不一致（bug）。日志里必须显眼，而不是被当成又一条普通 401。
+#: 单独跑本函数做判据对照时，它的含义就是"活跃"（见 `test_describe_rejection_…`）。
+REJECTION_NOT_REJECTED = "not_rejected"
+
+
+def describe_rejection(db: DbSession, raw_token: str | None) -> str:
+    """`resolve` 拒绝这条令牌的**成因**（只用于日志）。
+
+    ## 为什么是独立的第二条查询
+
+    `resolve` 的四个判据全在 SQL 里，`None` 就是"某一条不满足"，拿不到是哪一条。
+    把 `resolve` 改成返回成因会动 T3 已定稿的构件级契约（D17 区域），而这里只需要
+    在**已经要返回 401** 的那条路径上多一次按唯一索引的点查询 ——— 失败路径的
+    额外开销由限流（T6）兜住，成功路径一次都不付。
+
+    ## 与 `resolve` 的判据必须**互为补集**
+
+    | `resolve` 认为有效 | 本函数认为失效 |
+    |---|---|
+    | `absolute_expires_at > now()` | `absolute_expires_at <= now()` |
+    | `last_seen_at > now() - 7d` | `last_seen_at <= now() - 7d` |
+
+    "一边 `>`、一边 `<`"会在边界上留一个谁都说不清的空隙，所以这里刻意写成
+    **正好的补集**，并由 `test_describe_rejection_agrees_with_resolve` 对四种
+    构造状态逐一验证"resolve 拒绝 ⟺ 本函数给出非活跃成因"。
+    """
+    if not is_well_formed_token(raw_token):
+        return REJECTION_UNKNOWN
+    assert isinstance(raw_token, str)  # 供类型收窄；上一行已保证
+
+    row = db.execute(
+        select(
+            case(
+                (Session.revoked_at.is_not(None), REJECTION_REVOKED),
+                (Session.absolute_expires_at <= func.now(), REJECTION_ABSOLUTE_EXPIRED),
+                (
+                    Session.last_seen_at <= _days_before_now(IDLE_TIMEOUT_DAYS),
+                    REJECTION_IDLE_EXPIRED,
+                ),
+                else_=REJECTION_NOT_REJECTED,
+            )
+        ).where(Session.token_hash == hash_session_token(raw_token))
+    ).first()
+
+    return REJECTION_UNKNOWN if row is None else str(row[0])
+
+
+# ---------------------------------------------------------------------------
+# 活跃会话列表（T7）
+# ---------------------------------------------------------------------------
+
+#: 单次返回的活跃会话上限（2026-10-26 裁决 B-1）。
+ACTIVE_SESSION_LIMIT = 50
+
+
+@dataclass(frozen=True)
+class ActiveSession:
+    """一行"活跃会话"的对外投影。
+
+    刻意不含 `revoked_reason`（裁决 B-4）：列表只含未撤销行，该字段恒为 NULL；
+    若将来放宽判据把已撤销行也列出来，它会告诉一个已控制会话的攻击者
+    "管理员刚刚做了什么" —— 那是反向信息泄漏。
+    """
+
+    session_id: int
+    issued_at: datetime
+    last_seen_at: datetime
+    user_agent: str | None
+    #: 是否为**当前请求**所属的会话（裁决 B-3）。客户端读不到 `HttpOnly` Cookie，
+    #: 无法自己判断，必须由服务端算出来，否则"别删错设备"这个 UX 无法实现。
+    current: bool = False
+
+
+def list_active_sessions(
+    db: DbSession,
+    *,
+    user_id: int,
+    current_session_id: int | None = None,
+    limit: int = ACTIVE_SESSION_LIMIT,
+) -> list[ActiveSession]:
+    """列出该用户**当前真正可用**的会话（§14 / 裁决 B-1~B-4）。
+
+    判据与 `resolve` 共用 `_active_session_predicates()`：列表必须与鉴权同口径，
+    否则会出现"列表说活跃、请求说 401"这种让用户误判账号被盗的不一致。
+
+    排序 `last_seen_at DESC, id DESC`：`id` 作为 tie-breaker **不是可选项** ——
+    同一秒内的多次续期会让 `last_seen_at` 完全相同，只按它排序时 PG 的返回顺序
+    不稳定，用户会看到列表"自己跳"。`(last_seen_at, id)` 也正好是 keyset 分页的
+    天然游标，将来要翻页不必改排序。
+
+    `limit` 默认 50（裁决 B-1）：不设上限的查询会随"每次登录一行 + 最长 30+N 天
+    存活"持续变重。超额时**静默截断**，不返回 truncated 标志 —— 多一次 COUNT
+    换一个用户不会据此做决策的布尔值并不值得，文档写明上限即可。
+
+    只查本人：`user_id` 是必填关键字参数，越权在 SQL 层就不可能发生。
+    """
+    if limit < 1:
+        raise ValueError("limit 必须 ≥ 1")
+
+    rows = db.execute(
+        select(
+            Session.id,
+            Session.issued_at,
+            Session.last_seen_at,
+            Session.user_agent,
+        )
+        .where(Session.user_id == user_id, *_active_session_predicates())
+        .order_by(Session.last_seen_at.desc(), Session.id.desc())
+        .limit(limit)
+    ).all()
+
+    return [
+        ActiveSession(
+            session_id=row.id,
+            issued_at=row.issued_at,
+            last_seen_at=row.last_seen_at,
+            user_agent=row.user_agent,
+            current=current_session_id is not None and row.id == current_session_id,
+        )
+        for row in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 续期（P-1：包装归 T7，逻辑仍在 session_renewal）
+# ---------------------------------------------------------------------------
+
+
+def renew(db: DbSession, *, session_id: int) -> bool:
+    """续期的**委托**入口（P-1 裁决 / §15.1 的 T7 五项之一）。
+
+    只做转发，**不复制**条件 UPDATE，也不另写提交逻辑 —— 事务边界已经完整落在
+    `session_renewal.renew_last_seen`。这里存在的唯一理由：让调用方（依赖层）
+    从 `session_service` 一个模块就能拿到全部会话能力，而不必知道续期被拆到了
+    另一个文件。
+
+    返回值语义与 `renew_last_seen` 完全一致：`True` 仅当条件 UPDATE 恰好命中
+    1 行**且** commit 成功，此时上层才允许下发 `Set-Cookie`。
+    """
+    return renew_last_seen(db, session_id)
 
 
 # ---------------------------------------------------------------------------

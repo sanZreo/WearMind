@@ -157,6 +157,104 @@ def test_unknown_session_is_not_an_error(harness: _Harness) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2026-10-26（T7）补的两个判据：撤销与绝对过期都不得续命
+#
+# 这两条在补齐之前是**假的**：旧 SQL 只有 `id` 与 `last_seen_at` 两个条件，
+# 只要会话足够陈旧（远早于 5 分钟阈值），已撤销或已过绝对期的会话照样会被 UPDATE。
+# 鉴权上无害（`resolve` 早已拒绝），但审计上会出现"已撤销却仍活跃"的行，
+# 且绝对过期被无条件续命，与 §7.2 的写入语句不一致。
+# ---------------------------------------------------------------------------
+
+
+def test_revoked_session_is_never_renewed(harness: _Harness) -> None:
+    _seed(harness, 1, minutes_ago=30)
+    harness.session.execute(
+        text("UPDATE sessions SET revoked_at = now(), revoked_reason = 'logout' WHERE id = 1")
+    )
+    harness.session.commit()
+    before = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+
+    assert renew_last_seen(harness.session, 1) is False
+
+    after = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+    assert after == before, "已撤销会话的 last_seen_at 不得前进"
+
+
+def test_absolutely_expired_session_is_never_renewed(harness: _Harness) -> None:
+    _seed(harness, 1, minutes_ago=30)
+    harness.session.execute(
+        text("UPDATE sessions SET absolute_expires_at = now() - interval '1 second' WHERE id = 1")
+    )
+    harness.session.commit()
+    before = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+
+    assert renew_last_seen(harness.session, 1) is False
+
+    after = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+    assert after == before, "绝对已过期的会话不得被续命"
+
+
+# ---------------------------------------------------------------------------
+# 5 分钟续期窗口的边界（§7.2 / §16.3；2026-10-27 T7 证据补齐）
+#
+# 判据是 `last_seen_at < now() - 5min`（**严格**小于），所以"刚好落在阈值上"
+# 属于**不续期**一侧。这里不构造"恰好 5 分整"：`now()` 在 UPDATE 与断言之间会
+# 漂移几毫秒，那样测的是时钟抖动而不是边界语义。两侧各留 1 秒，性质相同且结果稳定。
+# ---------------------------------------------------------------------------
+
+
+def _set_last_seen(h: _Harness, session_id: int, offset: str) -> None:
+    """把 `last_seen_at` 设成 `now() - interval '<offset>'`（秒级精度）。"""
+    h.session.execute(
+        text(f"UPDATE sessions SET last_seen_at = now() - interval '{offset}' WHERE id = :sid"),
+        {"sid": session_id},
+    )
+    h.session.commit()
+
+
+def test_just_inside_the_window_is_not_renewed(harness: _Harness) -> None:
+    """4 分 59 秒 → 不续期（还没越过 5 分钟）。
+
+    与 `test_skips_within_threshold`（刚写过、差 10 秒）不同：这一格贴着阈值，
+    把阈值改成 4 分钟、或把条件写成 `<=` 之外的任何偏移，都会让它红。
+    """
+    _seed(harness, 1, minutes_ago=10)
+    _set_last_seen(harness, 1, "4 minutes 59 seconds")
+    before = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+
+    assert renew_last_seen(harness.session, 1) is False
+
+    after = harness.conn.execute(
+        text("SELECT last_seen_at FROM sessions WHERE id = 1")
+    ).scalar_one()
+    assert after == before, "阈值内不得写 last_seen_at"
+
+
+def test_just_outside_the_window_is_renewed(harness: _Harness) -> None:
+    """5 分 01 秒 → 续期（越过阈值 1 秒就该写）。
+
+    这一条与上一条配对存在：只有"两侧都断言"，才能证明阈值不是被整体挪动过。
+    单独测任意一侧时，把 `IDLE_RENEWAL_MINUTES` 从 5 改成 3 仍然全绿。
+    """
+    _seed(harness, 1, minutes_ago=10)
+    _set_last_seen(harness, 1, "5 minutes 1 second")
+    assert _is_fresh(harness, 1) is False, "前置：这一行还不算新鲜"
+
+    assert renew_last_seen(harness.session, 1) is True
+    assert _is_fresh(harness, 1) is True, "越过阈值却没有写 last_seen_at"
+
+
+# ---------------------------------------------------------------------------
 # 事务边界（本方案的核心价值）
 # ---------------------------------------------------------------------------
 

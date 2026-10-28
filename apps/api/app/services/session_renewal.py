@@ -41,11 +41,23 @@ IDLE_RENEWAL_MINUTES = 5
 
 # 条件 UPDATE：判据与写入都用**数据库时间**（`now()`），不掺应用进程时钟 ——
 # 否则多实例之间的时钟漂移会让"到底续没续"取决于哪台机器处理了请求。
+#
+# **四个条件，缺一不可**（§7.2 的"写入语句"行逐字对应）：
+#   `id` 命中 → 是这条会话；
+#   `revoked_at IS NULL` → 不复活已撤销/已退出的会话；
+#   `absolute_expires_at > now()` → 不给已撞绝对上限的会话续命；
+#   `last_seen_at < now() - 5min` → 节流，避免每个请求都写。
+# 后两个条件是 2026-10-26 T7 补的：T3 的版本只有前两个，结果是
+# 一个已被撤销的会话只要还有人拿着旧 Cookie 来，`last_seen_at` 就会继续前进 ——
+# 鉴权上无害（`resolve` 已经拒绝它），但审计上会出现"已撤销却仍活跃"的行，
+# 且绝对已过期的行同样会被无条件续命，与 §7.2 的表格不一致。
 _RENEW_STATEMENT = text(
     """
     UPDATE sessions
        SET last_seen_at = now()
      WHERE id = :session_id
+       AND revoked_at IS NULL
+       AND absolute_expires_at > now()
        AND last_seen_at < now() - (:threshold_minutes * interval '1 minute')
     """
 )

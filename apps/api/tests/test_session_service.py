@@ -31,11 +31,19 @@ from app.models import Session
 from app.services.session_renewal import renew_last_seen
 from app.services.session_service import (
     ABSOLUTE_TIMEOUT_DAYS,
+    ACTIVE_SESSION_LIMIT,
     IDLE_TIMEOUT_DAYS,
+    REJECTION_ABSOLUTE_EXPIRED,
+    REJECTION_IDLE_EXPIRED,
+    REJECTION_NOT_REJECTED,
+    REJECTION_REVOKED,
+    REJECTION_UNKNOWN,
     TOKEN_LENGTH,
+    describe_rejection,
     hash_session_token,
     is_well_formed_token,
     issue,
+    list_active_sessions,
     new_session_token,
     purge_expired,
     resolve,
@@ -717,3 +725,148 @@ def test_new_session_token_is_ascii_and_never_empty() -> None:
     assert token.isascii()
     assert is_well_formed_token(token)
     assert hash_session_token(token) != hash_session_token(new_session_token())
+
+
+# ---------------------------------------------------------------------------
+# 21 活跃会话列表：上限、同刻稳定排序、`limit` 守卫（2026-10-27 T7 证据补齐）
+#
+# 这三条在补齐前**完全没有测试**：把 `.limit()` 整行删掉、把 `Session.id.desc()`
+# 改成 `asc()`、把 `limit < 1` 的守卫删掉，全量测试都仍然全绿 —— 也就是说
+# "最多返回 50 条"与"同一时刻顺序稳定"当时只是文档里的承诺，不是被验证的行为。
+#
+# 为什么直接调服务函数而不是打 `GET /auth/sessions`：端点进入路由之前会先走
+# `resolve_user_context`，当前会话一旦陈旧就会被**先续期**（`last_seen_at` 写成
+# `now()`），"两条会话时间戳完全相同"这个前提在 HTTP 层根本构造不出来 ——
+# 那样测出来的顺序来自续期的副作用，而不是排序规则本身。
+# ---------------------------------------------------------------------------
+
+
+def test_list_active_sessions_is_capped_at_fifty(db_session) -> None:
+    """56 条活跃会话只返回 50 条，且留下的必须是**最新**的 50 条。
+
+    断言分三层，缺一层都会留下假绿：
+    ① 数量**恰好 50**（只断言 `<= 50` 时，"函数返回 3 条"也算通过）；
+    ② 最新一条在首位、最早一条被截掉（证明截断方向是"保留最新"而不是任意 50 条）；
+    ③ 整个列表按 `(last_seen_at, id)` 单调不增（证明排序仍然生效）。
+
+    ⚠️ **①的期望值写死 50，刻意不引用 `ACTIVE_SESSION_LIMIT`**（Round 25 / F3 裁决）。
+    引用被测常量会让这条断言**自指**：把常量从 50 改成 100 时它照样绿 ——
+    它只证明"函数用了那个常量"，不证明"那个常量是 50"。T10 的 M3 变异实测确认过
+    这一点（改常量后本文件全绿，只有端点级的
+    `test_sessions_endpoint_returns_exactly_fifty_when_more_are_active` 打红）。
+    造数据仍用常量 + 6：那是**夹具规模**，不是被验收的契约。
+    """
+    user = make_user(db_session, "Alice")
+    issued = [issue(db_session, user_id=user.id) for _ in range(ACTIVE_SESSION_LIMIT + 6)]
+    oldest, newest = issued[0], issued[-1]
+    assert newest.session_id > oldest.session_id, "前置：id 按签发顺序递增"
+    assert len(issued) > 50, "前置：必须真的超过 50 条才有截断可测"
+
+    rows = list_active_sessions(db_session, user_id=user.id)
+
+    assert len(rows) == 50, f"上限失效：拿到 {len(rows)} 条"
+    returned = [row.session_id for row in rows]
+    assert rows[0].session_id == newest.session_id, "最新的一条不在首位"
+    assert oldest.session_id not in returned, "最早的一条没有被截掉（截断方向反了？）"
+    pairs = [(row.last_seen_at, row.session_id) for row in rows]
+    assert pairs == sorted(pairs, reverse=True), "返回顺序不是 (last_seen_at, id) 降序"
+
+
+def test_list_active_sessions_breaks_ties_by_id_desc(db_session) -> None:
+    """`last_seen_at` **完全相同**时按 `id DESC` 定序。
+
+    用两个**不同**的时间戳是测不出 tie-breaker 的 —— 那时 `id` 根本不参与比较，
+    把 `Session.id.desc()` 删掉照样绿。这里把两条钉死在同一时刻：同一事务里
+    `now()` 恒定，一次 UPDATE 就能让两行的 `last_seen_at` 逐微秒相同。
+
+    顺序不稳定的后果不是"错"，而是"抖"：同一秒内的多次续期会让设备列表在两次
+    刷新之间自己换位，而这种抖动在生产里几乎无法复现。
+    """
+    user = make_user(db_session, "Alice")
+    older = issue(db_session, user_id=user.id)
+    newer = issue(db_session, user_id=user.id)
+    assert newer.session_id > older.session_id, "前置：id 必须不同"
+    db_session.execute(
+        text("UPDATE sessions SET last_seen_at = now() - interval '1 hour' WHERE user_id = :uid"),
+        {"uid": user.id},
+    )
+    db_session.flush()
+
+    rows = list_active_sessions(db_session, user_id=user.id)
+
+    assert len(rows) == 2
+    assert rows[0].last_seen_at == rows[1].last_seen_at, "前置：两条时间戳必须完全相同"
+    assert [row.session_id for row in rows] == [newer.session_id, older.session_id], (
+        "同一时间戳下没有按 id 降序：tie-breaker 失效"
+    )
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, -50])
+def test_list_active_sessions_rejects_a_non_positive_limit(db_session, bad_limit: int) -> None:
+    """`limit < 1` 必须立刻失败，而不是"悄悄返回空列表"。
+
+    空列表是这里最坏的失败模式：调用方会把"我传错了参数"读成"这个账号没有活跃设备"。
+    本用例同时钉住"守卫存在"与"守卫在查询之前"（抛异常即证明没有发出 SQL）。
+
+    ⚠️ **契约差异（2026-10-27 实测，未改业务代码）**：设计文档没有约定这个守卫的
+    异常类型；实现抛内建 `ValueError`，而 T5 里同形状的闸门守卫
+    （`security.py` 的 `limit < 1`）抛 `ConfigurationError`。本轮只补测试，
+    因此断言**实际**契约。若人工裁决应统一为 `ConfigurationError`，需要改实现
+    （一行）并把这里的期望类型同步改掉 —— 两者必须同时改，否则测试会红。
+    """
+    user = make_user(db_session, "Alice")
+
+    with pytest.raises(ValueError) as excinfo:
+        list_active_sessions(db_session, user_id=user.id, limit=bad_limit)
+
+    assert "limit" in str(excinfo.value), "失败信息没有指出是哪个参数"
+
+
+# ---------------------------------------------------------------------------
+# 拒绝成因（T9）：只进日志，且必须与 resolve 互为补集
+# ---------------------------------------------------------------------------
+
+
+def test_describe_rejection_agrees_with_resolve(db_session) -> None:
+    """两份判据必须**互为补集**，一次对四种状态逐一验证。
+
+    这是本函数的唯一防漂移手段：`resolve` 与 `describe_rejection` 各写了一遍
+    判据（前者 `>`、后者 `<=`），任何一边改了方向或常量，都会出现
+    "resolve 拒绝了 A，而成因说 A 还活跃"（或反过来：401 的日志里写着 `not_rejected`）。
+    那种错误不会让任何行为测试红掉 —— 它只会让日志说谎。
+    """
+    user = make_user(db_session, "成因对照")
+
+    active = issue(db_session, user_id=user.id)
+
+    revoked = issue(db_session, user_id=user.id)
+    assert revoke(db_session, session_id=revoked.session_id, user_id=user.id, reason="logout")
+
+    expired_absolutely = issue(db_session, user_id=user.id)
+    _backdate(db_session, expired_absolutely.session_id, absolute_is_now=True)
+
+    expired_idle = issue(db_session, user_id=user.id)
+    _backdate(db_session, expired_idle.session_id, last_seen_days_ago=IDLE_TIMEOUT_DAYS + 1)
+
+    cases = [
+        (active.raw_token, REJECTION_NOT_REJECTED, False),
+        (revoked.raw_token, REJECTION_REVOKED, True),
+        (expired_absolutely.raw_token, REJECTION_ABSOLUTE_EXPIRED, True),
+        (expired_idle.raw_token, REJECTION_IDLE_EXPIRED, True),
+    ]
+
+    for raw_token, expected_reason, should_be_rejected in cases:
+        resolved = resolve(db_session, raw_token)
+        reason = describe_rejection(db_session, raw_token)
+
+        assert reason == expected_reason
+        assert (resolved is None) is should_be_rejected
+        # 补集关系：resolve 拒绝 ⟺ 成因不是"未拒绝"
+        assert (resolved is None) == (reason != REJECTION_NOT_REJECTED)
+
+
+def test_describe_rejection_treats_malformed_and_unknown_alike(db_session) -> None:
+    """格式不对与查不到合并成 `unknown`：这个区分对排障没价值，对探测有价值。"""
+    assert describe_rejection(db_session, None) == REJECTION_UNKNOWN
+    assert describe_rejection(db_session, "short") == REJECTION_UNKNOWN
+    assert describe_rejection(db_session, new_session_token()) == REJECTION_UNKNOWN

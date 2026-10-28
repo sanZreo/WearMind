@@ -16,6 +16,23 @@ from tests.factories import make_user
 
 BASE = "/api/v1/items"
 
+#: §9.6 要求 `/items` 的写操作带 `Origin`（2026-10-27 / T8a 起）。这三个用例文件的
+#: 断言**一行没改** —— 只是把"一个合法请求长什么样"补齐了。CSRF 头在这里不需要：
+#: `api_client` 用的是开发身份（没有会话），而令牌只在"解析出会话"时才要求（§9.6 规则 2）。
+ORIGIN = {"Origin": "http://localhost:3000"}
+
+
+@pytest.fixture(autouse=True)
+def _default_origin(api_client):
+    """给本模块所有请求补上 `Origin`。
+
+    只在本模块生效（`api_client` 是函数级夹具）：认证那几组测试需要显式构造
+    "缺 `Origin`"的请求，不能有这个默认值。
+    """
+    api_client.headers.update(ORIGIN)
+    yield
+    api_client.headers.pop("Origin", None)
+
 
 @pytest.fixture
 def other_user_item(db_session):
@@ -255,6 +272,9 @@ def test_list_pagination_params(api_client):
 def test_no_identity_in_production(api_client, monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DEV_USER_ENABLED", "false")
+    # 生产配置现在要求 COOKIE_SECURE=true（§9.1 / D24：否则 Settings 构造期就拒绝启动）。
+    # 本用例测的是"没有身份 → 401"，与 Cookie 无关，这里只是把环境补成**合法的生产配置**。
+    monkeypatch.setenv("COOKIE_SECURE", "true")
 
     assert api_client.get(BASE).status_code == 401
     assert api_client.post(BASE, json={"name": "白衬衫", "category": "top"}).status_code == 401

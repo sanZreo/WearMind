@@ -9,10 +9,13 @@
    避免"中途换用户"这类隐蔽的越权路径。
 3. `origin` 显式标注身份来源：
    - `development_identity`：本地开发用的固定身份（**不是认证**）
-   - `authenticated`：将来接入正式认证后由会话/令牌解析得出（**尚未实现**）
+   - `authenticated`：由服务端会话令牌解析得出（T7 起可用；仍是"有状态会话 +
+     `HttpOnly` Cookie"，不是 JWT）
 
-> ⚠️ 当前版本只有 `development_identity` 一种来源，且仅在 `APP_ENV=development`
-> 且显式开启 `DEV_USER_ENABLED` 时可用。这**不代表系统已具备认证能力**。
+> ⚠️ 两条来源**不同时存在**：请求带 Cookie 时只走会话解析，会话无效就 401，
+> **不会**回落成开发身份（否则"无效令牌"在开发环境里会静默变成"登录成功"，
+> 而生产行为是 401 —— 这种环境差异最难在测试里发现）。只有**完全没有 Cookie**
+> 时才回落到开发身份，且仍需 `APP_ENV=development` + 显式开启。
 """
 
 from __future__ import annotations
@@ -36,12 +39,17 @@ class UserContext:
     Attributes:
         user_id: 内部数据库主键（`users.id`），仓储层用它做数据隔离。
         public_id: 对外标识（UUID），用于日志与将来的对外接口，不暴露自增顺序。
-        origin: 身份来源。`development_identity` 表示开发注入，不是认证结果。
+        origin: 身份来源。`development_identity` 表示开发注入；`authenticated`
+            表示本次身份由**会话令牌**解析得出（T7 起，仅此一种认证路径）。
+        session_id: `sessions.id`；只有 `authenticated` 来源才有值。开发身份不是
+            会话，因此为 `None`。用于"当前会话"标记与续期接线 —— 它**不是**授权
+            依据（授权只看 `user_id`）。
     """
 
     user_id: int
     public_id: uuid.UUID
     origin: UserOrigin = UserOrigin.development_identity
+    session_id: int | None = None
 
     def __post_init__(self) -> None:
         # 防御性校验：user_id 必须是正整数，否则说明上游解析出了问题。
@@ -50,6 +58,21 @@ class UserContext:
             raise ValueError(f"UserContext.user_id 必须是正整数，收到 {self.user_id!r}")
         if not isinstance(self.public_id, uuid.UUID):
             raise TypeError("UserContext.public_id 必须是 uuid.UUID")
+        if self.session_id is not None and (
+            not isinstance(self.session_id, int)
+            or isinstance(self.session_id, bool)
+            or self.session_id <= 0
+        ):
+            raise ValueError(
+                f"UserContext.session_id 必须是正整数或 None，收到 {self.session_id!r}"
+            )
+        # 身份来源与会话必须一致：开发身份没有会话，认证身份必来自某条会话。
+        # 反之（authenticated 却没有 session_id）说明解析路径漏了一步，
+        # 那会让续期静默失效 —— 用户会在 7 天后"随机掉线"且日志里看不出原因。
+        if self.origin is UserOrigin.authenticated and self.session_id is None:
+            raise ValueError("authenticated 来源必须带 session_id")
+        if self.origin is UserOrigin.development_identity and self.session_id is not None:
+            raise ValueError("development_identity 来源不应带 session_id")
 
     @property
     def is_development_identity(self) -> bool:
