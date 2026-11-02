@@ -1,0 +1,89 @@
+# WearMind — 反向代理模板（Caddy 2）
+#
+# 拓扑：浏览器 → Caddy(443) → api:8000 / web:3000
+#
+# 三个关键点，都和"安全默认"有关：
+#
+# 1. **不发布 api / web 端口**（见 compose.yaml）。Caddy 是唯一入口，所以
+#    `X-Forwarded-For` 只有一个可能的写入者。
+# 2. **覆盖而不是追加** `X-Forwarded-For`：Caddy 默认会往客户端自带的头后面追加，
+#    于是上游能收到 "伪造值, 真实值"。应用虽然从右往左取，但"头里存在伪造值"本身
+#    就是不该发生的事。这里直接写成 `{remote_host}`，头里永远只有一个地址。
+# 3. **请求体上限在代理层也判一次**：应用层的 413 是结构化的，代理层的上限只是
+#    防止超大 body 先被代理读进内存/磁盘。两者都设，值是"应用上限 + 一点余量"。
+
+{
+	email {$ACME_EMAIL}
+	# 管理 API 只监听本地回环（默认行为）。显式写出来，避免将来有人用
+	# `--resume` / 自定义镜像把它开到 0.0.0.0。
+	admin off
+	# 日志走 stdout，由 Docker 的 json-file 驱动轮转（见 compose 的 max-size）
+	log {
+		output stdout
+		format json
+		level INFO
+	}
+}
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	request_body {
+		max_size {$MAX_REQUEST_BODY}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		# 不回显服务端软件与版本
+		-Server
+	}
+
+	# 健康检查与 API 必须在**同一个源**上：会话 Cookie 是 SameSite=Lax，
+	# 而且写操作的 Origin 白名单就是这一个源。
+	handle /health* {
+		reverse_proxy api:8000 {
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 30s
+				read_timeout 60s
+				write_timeout 30s
+			}
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000 {
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				# 推荐接口的后端预算是 15 秒（WORKFLOW_DEADLINE_S），这里给到 30 秒，
+				# 保证"应用自己超时"先于"代理掐断"发生 —— 否则用户看到的是 502，
+				# 而不是一条能解释的错误。
+				response_header_timeout 30s
+				read_timeout 60s
+				write_timeout 30s
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy web:3000 {
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 30s
+				read_timeout 60s
+			}
+		}
+	}
+}

@@ -1,0 +1,60 @@
+# Python 镜像的构建上下文（仓库根）忽略规则。
+#
+# 目的有两个：让构建可控（不把本机虚拟环境、仓库历史、运行数据塞进去），
+# 以及**保证镜像里没有秘密与本机数据** —— `.env`、上传图片、`var/e2e` 的隔离
+# 产物、日志、备份都不该进入任何交付物。
+#
+# 注意：Dockerfile 只需要 `pyproject.toml`、`uv.lock`、`apps/api/{app,migrations,alembic.ini}`、
+# `apps/worker/wearmind_worker`、两个成员包的 `pyproject.toml`。别把整个仓库 COPY 进去。
+
+.git
+.gitignore
+.github
+
+# 虚拟环境与缓存
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# 依赖与产物
+**/node_modules
+**/.next
+**/*.tsbuildinfo
+
+# 运行数据：上传图片、日志、数据库备份、验证产物
+var
+backups
+*.log
+*.dump
+*.sql.gz
+
+# 环境与凭据：任何形态的 .env 都不进镜像（运行期由 compose env_file 注入）
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.pgpass
+
+# 与运行时无关的目录
+docs
+tests
+apps/api/tests
+apps/web
+packages
+scripts
+.workbuddy
+.dsh-acl-recovery
+deploy/.env
+deploy/compose.yaml
+deploy/Caddyfile
+deploy/web.Dockerfile
+deploy/README.md

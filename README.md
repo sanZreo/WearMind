@@ -2,9 +2,14 @@
 
 AI 个人穿搭顾问。用照片或文字建立数字衣柜，结合天气、场景与个人偏好生成穿搭建议。
 
-> **当前状态：Phase 0（项目骨架）**
-> 只有可运行的前后端骨架与健康检查，**没有任何业务功能**。
-> 衣柜、登录、AI 推荐、定时任务均未实现。
+> **当前状态：Phase 14（单机部署准备）**
+> 衣柜 / 登录 / 识别草稿 / 推荐 / 反馈 / 清理 Worker 已可用；部署材料在
+> [`deploy/`](deploy/README.md)（Docker Compose 单机）。
+>
+> **受控试用尚未可用**：部署材料齐全，但容器运行、代理链路与访问限制尚未验证；
+> 公开注册另需邮箱验证/找回、MFA、共享限流与告警，在线模型与多实例各有前置条件。
+> 分级门槛见 [`docs/design/phase14-deployment.md`](docs/design/phase14-deployment.md)
+> 与 [`docs/reports/2026-11-02-phase15-release-candidate.md`](docs/reports/2026-11-02-phase15-release-candidate.md)。
 
 ## 目录结构
 
@@ -163,14 +168,35 @@ python -m alembic -c apps/api/alembic.ini current
 
 > 应用启动时**不会**自动执行迁移。迁移是部署动作，不是启动副作用。
 
-### 4. Worker（可选）
+### 4. Worker（清理任务，Phase 12 / 14）
+
+Worker 与 API **分开启动**，复用同一份 `apps/api/.env`（`WEARMIND_ENV_FILE` 可覆盖，
+环境变量优先级最高）。它只做三件事：清过期识别草稿（行 + 文件）、清过期推荐凭据
+与到期反馈、清自己的执行记录（`worker_runs`，保留 30 天）。
 
 ```bash
-cd apps/worker
-uv run python -m wearmind_worker
+# 单次（cron / 手工排查）
+uv run python -m wearmind_worker run
+
+# 只读：会删多少、有多少待删文件。不写任何东西（连执行记录都不写）
+uv run python -m wearmind_worker run --dry-run
+
+# 常驻：默认每 300 秒一轮（WORKER_INTERVAL_S 或 --interval）
+uv run python -m wearmind_worker run --daemon --interval 300
+
+# 最近几次执行结果（读 worker_runs；**没有**公开管理端点）
+uv run python -m wearmind_worker status --limit 10
+
+# 健康检查：有 dead 墓碑（重试用完、文件还在）或某任务最近一次失败 → 退出码 3
+uv run python -m wearmind_worker status --check
 ```
 
-当前会打印"没有已注册任务"后退出 —— 这是 Phase 0 的预期行为，不是故障。
+- 多进程互斥靠 PostgreSQL 会话级咨询锁（`pg_try_advisory_lock`）：锁被占时本轮
+  直接跳过并以 0 退出，**不排队、不重复执行**。进程被 kill 时连接断开，锁自动释放。
+- 退出码：`0` 正常（含"锁被占跳过"与收到停止信号）、`1` 有任务失败、`2` 配置缺失/不安全。
+- 配置项见 `.env.example` 的「定时清理 Worker（Phase 12）」一节；
+  设计、事务边界与已知限制见
+  [`docs/design/phase12-worker-design.md`](docs/design/phase12-worker-design.md)。
 
 ### 5. 测试
 
@@ -255,15 +281,18 @@ uv run python scripts/db_bootstrap.py --apply   # 创建角色与库（已存在
 
 ## 安全说明（避免误解）
 
-- **仍然没有登录、没有认证。** 当前的"当前用户"来自开发环境注入的固定身份，
-  仅 `APP_ENV=development` + `DEV_USER_ENABLED=true` 时可用，非开发环境一律 401。
-- 已经具备的是**数据访问层的隔离形态**：仓储方法强制接收 `UserContext`，
-  所有 SQL 都带 `user_id` 过滤，越权与他人资源不存在返回相同 404。
-  **这不等于系统已完成安全隔离** —— 正式认证、会话管理、越权审计都还没有。
-- 因此本阶段**不能**用于存放真实个人数据，也不能部署到公网。
-- 上传目录 `var/uploads/` 已加入 `.gitignore`，且**不会**作为公开静态目录暴露。
-- 前端不接触任何模型密钥；所有模型调用将在后端完成。
-- `ONLINE_MODEL_API_KEY` 只从 `apps/api/.env` 读取，永不进入代码或日志。
+- **认证已实现，但服务端只有"邮箱 + 口令"这一种方式**：邮箱未验证、没有找回、
+  没有 MFA；会话是服务端有状态会话（`HttpOnly` Cookie，库里只存令牌哈希）。
+- 数据访问层强制以 `UserContext` 为边界，越权与他人资源不存在返回**逐字节相同**的 404。
+- 限流、进行中的推荐工作流都是**进程内**状态：只支持单 API worker / 单实例。
+  多 worker 会放大实际配额（应用在检测到 `WEB_CONCURRENCY>1` 时拒绝启动，
+  但 `--workers` 是命令行参数，必须靠部署模板固定）。
+- 上传目录不会作为公开静态目录暴露；生产镜像把 `uploads` 只挂给 API 与 Worker，
+  代理只转发 `/api/*` 与页面。
+- 前端不接触任何模型密钥；`LLM_PROVIDER=fake` 是默认值（不联网，输出标记 `fake=true`）。
+  `ONLINE_MODEL_API_KEY` 只从环境注入，日志经脱敏（含堆栈）。
+- 反向代理部署必须设置 `TRUSTED_PROXIES`：不设置时 `X-Forwarded-For` 完全不被采信，
+  所有用户会共用代理 IP 的限流桶。
 
 ## 文档
 

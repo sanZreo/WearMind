@@ -1,0 +1,225 @@
+# WearMind — 单机受控试用部署（Docker Compose）
+#
+# 一套方案，四个服务 + 一个反向代理：
+#
+#   proxy(Caddy HTTPS) → api(FastAPI, 1 worker) → db(PostgreSQL 17)
+#                     → web(Next.js)
+#                      worker(清理任务) → db + uploads 卷
+#
+# 三条刻意的"不做"：
+#   1. **api / web / db 都不发布端口**。宿主机只能通过代理进来；数据库与 API 的
+#      端口暴露等于把"限制访问"这件事交给防火墙，而这里不依赖防火墙。
+#   2. **api 固定 `--workers 1`**。限流与进行中的工作流都在进程内（见
+#      `docs/design/phase14-deployment.md`），多 worker 会让它们各自为政。
+#   3. **迁移不随启动执行**。`migrate` 放在 `tools` profile 里，必须显式运行。
+#
+# 使用方式见 `deploy/README.md`；变量见 `deploy/.env.example`（复制成 `deploy/.env`）。
+
+name: wearmind
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    # 日志轮转（有界）：单文件 10 MiB、最多 5 个 → 每服务上限约 50 MiB。
+    # 不做这一项时 Docker 默认**无上限**，一个反复报错的接口能把磁盘写满。
+    max-size: "10m"
+    max-file: "5"
+
+x-api-common: &api-common
+  build:
+    # 上下文是**仓库根**：Python 镜像需要 workspace 根的 pyproject 与 uv.lock
+    context: ..
+    dockerfile: deploy/api.Dockerfile
+  image: wearmind/api:local
+  env_file:
+    - .env
+  environment:
+    # 生产基线：缺任何一项 Settings 会拒绝构造（启动失败），而不是降级运行
+    APP_ENV: production
+    LOG_FORMAT: json
+    DATABASE_URL: ${DATABASE_URL:?必须在 deploy/.env 中设置 DATABASE_URL}
+    # 必须与 SITE_ORIGIN 完全一致：它同时是 CORS 白名单与写操作的 Origin 校验表
+    CORS_ORIGINS: ${SITE_ORIGIN:?必须在 deploy/.env 中设置 SITE_ORIGIN}
+    COOKIE_SECURE: "true"
+    # 只有这个网段能让我们相信 X-Forwarded-For（见 compose 末尾的 networks）
+    TRUSTED_PROXIES: 172.28.0.0/16
+    UPLOAD_DIR: /data/uploads
+    # 开发身份与在线外发一律关闭；要开在线模型必须显式改这里并满足前置条件
+    DEV_USER_ENABLED: "false"
+    LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+  depends_on:
+    db:
+      condition: service_healthy
+  logging: *default-logging
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wearmind}
+      POSTGRES_USER: ${POSTGRES_USER:-wearmind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?必须在 deploy/.env 中设置 POSTGRES_PASSWORD}
+      # 时区不影响正确性（所有时间列都是 timestamptz），但让 `psql` 里的 now() 可读
+      TZ: UTC
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging: *default-logging
+    restart: unless-stopped
+    # 不发布端口：数据库只在本 compose 网络内可见
+
+  migrate:
+    <<: *api-common
+    profiles: ["tools"]
+    # 迁移是**部署动作**，不是启动副作用：应用启动时不跑 alembic
+    working_dir: /app/apps/api
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    <<: *api-common
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # 固定 1：多 worker 下进程内限流与 LiveRuns 会各自为政
+      - --workers
+      - "1"
+      # **显式关掉** uvicorn 的代理头处理（它的默认值是开，且默认信任 127.0.0.1）：
+      # 可信链由应用自己按 TRUSTED_PROXIES 解析。让 uvicorn 也改一遍
+      # request.client，等于把"真实对端"抹掉 —— 一旦代理与 API 同机（对端是
+      # 127.0.0.1），伪造的 X-Forwarded-For 就会被 uvicorn 当成客户端地址。
+      - --no-proxy-headers
+    volumes:
+      - uploads:/data/uploads
+    read_only: true
+    tmpfs:
+      # 上传的 multipart 在超出门限后会落到临时文件；根文件系统只读，必须给 /tmp
+      - /tmp:size=128m,mode=1777
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # 就绪探针：数据库不可用时 `/health/ready` 返回 503，编排层能看到"没准备好"
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8000/health/ready", timeout=3).status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    stop_grace_period: 30s
+
+  worker:
+    <<: *api-common
+    # 同一个镜像、不同的命令：清理任务与 API 是同一个代码库的两个入口
+    command: ["python", "-m", "wearmind_worker", "run", "--daemon"]
+    volumes:
+      - uploads:/data/uploads
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # dead 墓碑 > 0 或某任务最近一次失败 → 退出码 3 → unhealthy
+      test: ["CMD", "python", "-m", "wearmind_worker", "status", "--check"]
+      interval: 5m
+      timeout: 15s
+      retries: 2
+      start_period: 60s
+    stop_grace_period: 30s
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        # 只是排序：先让 API 起来（迁移已单独执行过），避免 worker 在空库上刷错误日志
+        condition: service_started
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: ../../deploy/web.Dockerfile
+      args:
+        # **相对** API 路径：浏览器与页面同源，请求经代理到 API。
+        # 这样镜像与域名无关，换域名不需要重新构建前端。
+        NEXT_PUBLIC_API_BASE_URL: /api/v1
+    image: wearmind/web:local
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      # Next 在运行时需要写缓存目录；只读根文件系统下给它一块内存盘
+      - /app/.next/cache:size=64m,mode=1777
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          fetch("http://127.0.0.1:3000/login").then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+
+  proxy:
+    image: caddy:2-alpine
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?必须在 deploy/.env 中设置 SITE_ADDRESS}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      # 代理层的请求体上限，比应用层（5 MiB + 256 KiB）略宽：
+      # 让"稍微超一点"的请求由应用给出结构化 413，而不是代理返回纯文本
+      MAX_REQUEST_BODY: ${MAX_REQUEST_BODY:-6MiB}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *default-logging
+    restart: unless-stopped
+
+volumes:
+  db_data:
+  uploads:
+    # 私有图片：只在 api / worker 容器内挂载，**不**给 web 或 proxy，
+    # 因此不存在"静态目录直接下载"的路径
+  caddy_data:
+  caddy_config:
+
+networks:
+  default:
+    # 固定网段：`TRUSTED_PROXIES` 需要一个稳定值。
+    # 用动态网段时，容器重启后代理 IP 变化会让 XFF 信任链静默失效 ——
+    # 表现为"所有用户共用一个限流桶"，很难联想到是网段变了。
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
