@@ -16,7 +16,7 @@ import logging
 import sys
 from datetime import UTC, datetime
 
-from app.core.redact import RedactionFilter
+from app.core.redact import RedactionFilter, redact_text
 
 request_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 
@@ -48,6 +48,33 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
+class RedactingFormatter(logging.Formatter):
+    """先 `format()`、再对**最终文本**脱敏（Phase 13 修的长期遗留）。
+
+    为什么必须在这一层：`record.exc_info` 是 formatter 在过滤器**之后**渲染的，
+    所以 `logger.exception(...)` 打出来的堆栈从来没有经过 `RedactionFilter`。
+    而堆栈恰恰是最容易带出东西的地方 —— SQLAlchemy 的
+    `[parameters: (...)]`、psycopg 的连接异常里的整条 DSN、供应商 SDK 的
+    request/response 片段。
+
+    在最终文本上再过一遍规则，是唯一"对 text 与 json 都成立、且不依赖每个调用方
+    记得别写"的做法。代价是：堆栈里的邮箱、令牌会变成占位符 —— 那是本意。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))
+
+
+class RedactingJsonFormatter(JsonFormatter):
+    """JSON 同理：序列化**之后**整体脱敏。
+
+    只替换其中的字符串内容，不会破坏 JSON（所有占位符都不含引号/反斜杠）。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))
+
+
 TEXT_FORMAT = "%(asctime)s %(levelname)-8s [%(request_id)s] %(name)s: %(message)s"
 
 
@@ -58,9 +85,9 @@ def setup_logging(level: str = "INFO", fmt: str = "text") -> None:
     handler.addFilter(RedactionFilter())
     handler.addFilter(RequestIdFilter())
     if fmt == "json":
-        handler.setFormatter(JsonFormatter())
+        handler.setFormatter(RedactingJsonFormatter())
     else:
-        handler.setFormatter(logging.Formatter(TEXT_FORMAT, datefmt="%H:%M:%S"))
+        handler.setFormatter(RedactingFormatter(TEXT_FORMAT, datefmt="%H:%M:%S"))
 
     root = logging.getLogger()
     root.handlers.clear()

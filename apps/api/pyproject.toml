@@ -13,6 +13,13 @@ dependencies = [
     "alembic>=1.20.1",
     "psycopg[binary]>=3.3.6",
     "argon2-cffi>=25.1.0",
+    # Phase 4：图片解码 / 重编码。选 Pillow 而不是自己解析 JPEG/PNG：
+    # 手写解码器在"畸形图片"这一侧的失败面（溢出、越界读、解压炸弹）远大于
+    # 一个被广泛审计过的库；而且它同时给了我们"重编码即脱元数据"的能力。
+    "pillow>=11.0.0",
+    # multipart/form-data 解析（FastAPI 的 UploadFile 依赖它，且不会自动装）
+    "python-multipart>=0.0.20",
+    "httpx2>=2.0.0",
 ]
 
 [build-system]

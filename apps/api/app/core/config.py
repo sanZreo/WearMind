@@ -9,11 +9,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from enum import StrEnum
+from pathlib import Path
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: 仓库根（`apps/api/app/core/config.py` → core → app → api → apps → 根）。
+#: 上传目录的默认值用它做锚点，而不是相对当前工作目录：uvicorn 从别的目录启动时，
+#: "相对 CWD"会把图片悄悄写到一个谁也找不到的地方。
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 class AppEnv(StrEnum):
@@ -28,6 +35,14 @@ class LogFormat(StrEnum):
 
 
 class LLMProviderName(StrEnum):
+    """模型适配器选择。
+
+    `fake` 是**确定性**的本地适配器（不联网），用作默认值与测试基线；
+    `online` 指 OpenAI 兼容端点（Phase 7 唯一真实适配器）；
+    `ollama` 只保留配置位，本阶段任何调用都会得到明确的"未实现"。
+    """
+
+    fake = "fake"
     online = "online"
     ollama = "ollama"
 
@@ -43,6 +58,30 @@ class PrivacyMode(StrEnum):
 #: 自定的 25% 上限内。上调必须重做本机可用内存与峰值 RSS 实测并由用户显式授权。
 AUTH_HASH_CONCURRENCY_MIN = 1
 AUTH_HASH_CONCURRENCY_MAX = 4
+
+
+def _is_production_origin(origin: str) -> bool:
+    """判断一个 `CORS_ORIGINS` 项是否像"生产域名"。
+
+    `https://` 是硬要求：同站 Cookie 的 `Secure` 已经在生产强制打开，而浏览器不会
+    往 `http://` 页面发 `Secure` Cookie —— 留着 http 源只会让人以为自己配好了。
+    回环地址同样拒绝：它正是开发默认值（`http://localhost:3000`）的形态。
+    内网主机名与内网 IP **接受** —— 受控试用本来就可能落在一台内网机器上。
+    """
+    if not origin.startswith("https://"):
+        return False
+
+    host = origin[len("https://") :].split("/", 1)[0]
+    if host.startswith("["):  # IPv6 字面量：[::1]:443
+        closing = host.find("]")
+        host = host[1:closing] if closing != -1 else host
+    elif ":" in host:
+        host = host.rsplit(":", 1)[0]
+
+    host = host.strip().lower()
+    # 空主机名与回环地址都不是"生产域名"：它们正是开发默认值的形态
+    return bool(host) and host not in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+
 
 
 class Settings(BaseSettings):
@@ -79,13 +118,130 @@ class Settings(BaseSettings):
     # 看起来能调、实际不生效的旋钮 —— 那比没有更危险。
     auth_hash_concurrency: int = 4
 
-    # ---- 模型接入 ----
-    llm_provider: LLMProviderName = LLMProviderName.online
+    # ---- 衣物图片（Phase 4）----
+    # 本地私有存储的根目录。**默认值锚定仓库根**（见 `_REPO_ROOT`），不跟随 CWD。
+    # 该目录必须在 `var/` 下（`.gitignore` 已忽略 `var/*`），不允许放进静态资源目录 ——
+    # 否则图片会绕过授权被直接下载。
+    upload_dir: str = str(_REPO_ROOT / "var" / "uploads")
+    # 单张图片的字节上限，按"请求体大小"和"重编码后的保存大小"**各判一次**。
+    max_upload_bytes: int = 5 * 1024 * 1024
+    #: multipart/form-data 的包装开销（boundary、`Content-Disposition`、字段名、结尾分隔符）。
+    #: **入口层的请求体上限 = 文件上限 + 这个余量**：直接把 `max_upload_bytes` 当请求体
+    #: 上限，会把"图片本身刚好 5 MiB、加上包装就超了"的正常上传全部误杀。
+    #: 余量只给包装，不给"多传几个字段"—— 单文件上传的包装通常在 1 KiB 量级。
+    multipart_overhead_bytes: int = 256 * 1024
+    # 单边像素上限与总像素上限。前者挡"超长条幅"，后者挡解压炸弹
+    # （1 亿像素的 PNG 只有几十 KB，但解码要吃几百 MB 内存）。
+    max_image_side: int = 6000
+    max_image_pixels: int = 16_000_000
+
+    # ---- 模型接入（Phase 7）----
+    # 默认 `fake`：开发环境不需要任何外部 API 就能跑通调用链。生产要真实模型
+    # 必须显式设 LLM_PROVIDER=online 并配齐 base_url / 模型名 / Key。
+    llm_provider: LLMProviderName = LLMProviderName.fake
+    #: 厂商标识，仅用于展示与日志；不参与适配器选择（适配器按协议选，不按名字猜）
     online_model_provider: str = ""
+    #: OpenAI 兼容端点的根地址，例如 `https://api.example.com/v1`。
+    #: 空值 = 未配置。刻意不给官方默认值 —— 避免"以为只是开关，实际已经在往外发"。
+    online_model_base_url: str = ""
     online_model_name: str = ""
     online_model_api_key: str = ""
+    #: 该端点是否支持**图片输入**（Phase 9 的识别草稿）。
+    #:
+    #: 必须由运维显式声明：OpenAI 兼容协议只规定"形状"，不保证某个具体部署能看图，
+    #: 而"名字里带 vision"完全可能是网关转发到纯文本模型。声明为 true 才在
+    #: `ModelInfo.capabilities` 里加上 `vision` —— 能力来自声明，不来自模型名。
+    online_model_vision: bool = False
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:9b"
+
+    #: 连接 / 读取 / 总耗时（秒）。总耗时是所有重试共享的预算。
+    llm_connect_timeout_s: float = 3.0
+    llm_read_timeout_s: float = 20.0
+    llm_total_timeout_s: float = 30.0
+    #: 额外尝试次数（0 = 不重试）。只对 retryable 的错误生效。
+    llm_max_retries: int = 1
+    #: 同时在跑的模型调用上限。Argon2 之外的第二处资源边界：每次调用都占一个
+    #: 出站连接与一段线程时间，放开等于把"并发"外包给供应商的限流。
+    llm_max_concurrency: int = 2
+    #: 输入字符上限（prompt + system 合计）。超限在发请求前就拒绝。
+    llm_max_input_chars: int = 8000
+    #: 单次输出 token 上限（请求侧的硬顶，调用方只能要得更少）
+    llm_max_output_tokens: int = 512
+    #: 响应体字节上限。在读取过程中就生效，不把超大 body 读进内存。
+    llm_max_response_bytes: int = 256 * 1024
+    #: 本进程每分钟最多发起多少次模型调用（粗粒度预算，多进程不共享）
+    llm_calls_per_minute: int = 30
+    #: 单张图片进模型前的字节上限（识别用）。与 `MAX_UPLOAD_BYTES` 分开：
+    #: 上传上限是产品决定，图模型上限是供应商决定，两者不该被同一个值绑死。
+    llm_max_image_bytes: int = 5 * 1024 * 1024
+
+    # ---- 识别草稿的临时图片资产（Phase 9）----
+    #: 临时资产的有效期（小时）。过期后既不能被识别，也会在下次上传时被清理。
+    #: 它只是"识别用的中转文件"，不是用户的照片库 —— 故默认 24 小时而不是永久。
+    draft_image_ttl_hours: int = 24
+    #: 每个用户同时保留的临时资产上限。超出时删最早的那几个（行 + 文件）。
+    draft_image_max_live: int = 10
+    #: 单次识别的总预算（秒）。识别是同步交互，用户不会盯着等半分钟。
+    draft_vision_timeout_s: float = 12.0
+
+    # ---- 穿搭推荐（Phase 8）----
+    #: 一次推荐最多考虑多少件衣物（按最近添加取）。组合数量是乘法，
+    #: 没有上限就等于给"衣柜 500 件"送一个 O(n²) 的同步请求。
+    recommendation_max_items: int = 60
+    #: 请求模型增强时**这一次**调用的总预算（秒）。推荐是同步接口，用户不会为了
+    #: 一句解释等 30 秒，所以默认只有 8 秒。
+    #:
+    #: 它**不需要**小于 `LLM_TOTAL_TIMEOUT_S`：client 侧用的是
+    #: `min(这里, LLM_TOTAL_TIMEOUT_S)`，所以即使运维把全局预算调到 5 秒，
+    #: 这里写 8 秒也不会变成后门，只是被全局上限收紧。
+    recommendation_enhance_timeout_s: float = 8.0
+    #: 一次推荐**工作流**的总预算（秒）。涵盖读库、规则计算、可选模型增强与序列化。
+    #:
+    #: 它不等于模型那一次调用的预算：模型调用实际拿到的是
+    #: `min(RECOMMENDATION_ENHANCE_TIMEOUT_S, 剩余预算)`，所以这里的值只可能**收紧**
+    #: 模型调用，不可能放大。取消是协作式的 —— 已经在进行的模型调用不会被强行打断，
+    #: 但它的结果不会被采用。
+    workflow_deadline_s: float = 15.0
+
+    # ---- 推荐反馈（Phase 11）----
+    #: 推荐凭据的有效期（小时）。过期后不能再提交反馈，但**有反馈的**凭据会留到
+    #: `FEEDBACK_RETENTION_DAYS` 再清理 —— 否则用户看到推荐变了却找不到原因。
+    feedback_receipt_ttl_hours: int = 72
+    #: 凭据（连同其反馈）的最长保留天数。到期后由 Worker（或下次生成推荐时）清理。
+    feedback_retention_days: int = 90
+
+    # ---- 定时清理 Worker（Phase 12）----
+    #: 单条 SQL 处理多少行。批量太大 = 一次长事务 + 一条长锁；太小 = 空转。
+    #: 100 行对一个"每天清理一次"的任务已经足够，且单条语句耗时在毫秒级。
+    worker_batch_size: int = 100
+    #: 每类任务单轮最多处理多少条。**硬上限**：积压十万条时也不会让一次运行
+    #: 变成一场大扫除 —— 剩下的下一轮继续。
+    worker_max_items_per_run: int = 500
+    #: 单轮总耗时上限（秒）。到点就收尾（已完成的批次保留），下一轮接着做。
+    worker_run_deadline_s: float = 60.0
+    #: 常驻模式下两轮之间的间隔（秒）。
+    worker_interval_s: int = 300
+    #: 单个文件的删除最多尝试几次（含首次）。用完置为 `dead`，等人工看。
+    worker_file_max_attempts: int = 5
+    #: 文件删除失败后的退避基数与上限（秒）：30s → 60s → 120s … 封顶。
+    #: 退避写在数据库里（`next_attempt_at`），进程重启后照样生效。
+    worker_file_backoff_base_s: int = 30
+    worker_file_backoff_max_s: int = 3600
+    #: `worker_runs` 执行记录保留多少天（Phase 14）。它是**运维观测**数据，
+    #: 不是业务数据：不清理会让表随每轮任务线性增长，清理过猛则刚出事就查不到历史。
+    #: 30 天对"每日一次 + 每 5 分钟一次"的两种用法都够。
+    worker_run_retention_days: int = 30
+
+
+    # ---- 部署 / 反向代理（Phase 14）----
+    #: 可信代理的地址或 CIDR（逗号分隔）。**只有**来自这些地址的连接，其
+    #: `X-Forwarded-For` 才会被采信；其它来源的该头一律忽略，限流按 TCP 对端 IP 计。
+    #:
+    #: 默认空 = 谁都不信。这个默认值是对的：一个直连的 API 前面没有代理，
+    #: 采信 `X-Forwarded-For` 等于让客户端自己声明身份，按 IP 的限流当场失效。
+    #: 反向代理部署时必须显式写上网段（见 `deploy/`），否则所有用户共用代理 IP。
+    trusted_proxies: str = ""
 
     # ---- 隐私 ----
     privacy_mode: PrivacyMode = PrivacyMode.hybrid
@@ -161,6 +317,155 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _validate_llm_budget(self) -> Settings:
+        """模型调用的时间/规模参数在**构造期**校验。
+
+        这些值写错（比如总超时 0、并发 0）不会在启动时报错，只会在第一次真实
+        调用时变成"永远超时"或"永远排队"——那是最难排查的一类故障。
+        """
+        for name, value in (
+            ("LLM_CONNECT_TIMEOUT_S", self.llm_connect_timeout_s),
+            ("LLM_READ_TIMEOUT_S", self.llm_read_timeout_s),
+            ("LLM_TOTAL_TIMEOUT_S", self.llm_total_timeout_s),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} 必须大于 0")
+
+        if self.llm_connect_timeout_s > self.llm_total_timeout_s:
+            raise ValueError("LLM_CONNECT_TIMEOUT_S 不能大于 LLM_TOTAL_TIMEOUT_S")
+        if self.llm_max_retries < 0:
+            raise ValueError("LLM_MAX_RETRIES 不能为负（0 表示不重试）")
+        if self.llm_max_concurrency < 1:
+            raise ValueError("LLM_MAX_CONCURRENCY 至少为 1")
+        if self.llm_max_input_chars < 1:
+            raise ValueError("LLM_MAX_INPUT_CHARS 至少为 1")
+        if self.llm_max_output_tokens < 1:
+            raise ValueError("LLM_MAX_OUTPUT_TOKENS 至少为 1")
+        if self.llm_max_response_bytes < 1024:
+            raise ValueError("LLM_MAX_RESPONSE_BYTES 至少为 1024")
+        if self.llm_calls_per_minute < 1:
+            raise ValueError("LLM_CALLS_PER_MINUTE 至少为 1")
+        if not 64 * 1024 <= self.llm_max_image_bytes <= 20 * 1024 * 1024:
+            raise ValueError("LLM_MAX_IMAGE_BYTES 必须在 64 KiB–20 MiB 之间")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_recommendation_limits(self) -> Settings:
+        """推荐相关上限同样在**构造期**校验：这几个值写错只会表现为"推荐总是说衣柜不够"
+        或"推荐永远超时"，比启动失败难查得多。"""
+        if not 4 <= self.recommendation_max_items <= 500:
+            raise ValueError("RECOMMENDATION_MAX_ITEMS 必须在 4–500 之间")
+        if not 1 <= self.draft_image_ttl_hours <= 168:
+            raise ValueError("DRAFT_IMAGE_TTL_HOURS 必须在 1–168 之间")
+        if not 1 <= self.draft_image_max_live <= 50:
+            raise ValueError("DRAFT_IMAGE_MAX_LIVE 必须在 1–50 之间")
+        if not 0 < self.draft_vision_timeout_s <= 120:
+            raise ValueError("DRAFT_VISION_TIMEOUT_S 必须在 0–120 秒之间")
+        if not 1 <= self.feedback_receipt_ttl_hours <= 720:
+            raise ValueError("FEEDBACK_RECEIPT_TTL_HOURS 必须在 1–720 之间")
+        if not 1 <= self.feedback_retention_days <= 3650:
+            raise ValueError("FEEDBACK_RETENTION_DAYS 必须在 1–3650 之间")
+        if self.feedback_receipt_ttl_hours > self.feedback_retention_days * 24:
+            # 否则凭据会在"还没过期"的时候被保留期清理掉，反馈窗口名存实亡。
+            raise ValueError("FEEDBACK_RECEIPT_TTL_HOURS 不能超过 FEEDBACK_RETENTION_DAYS")
+        if not 1 <= self.workflow_deadline_s <= 120:
+            raise ValueError("WORKFLOW_DEADLINE_S 必须在 1–120 秒之间")
+        if not 0 < self.recommendation_enhance_timeout_s <= 300:
+            # 上限 300 秒只是防呆：写错一个 0 会变成"推荐接口挂 50 分钟"。
+            raise ValueError("RECOMMENDATION_ENHANCE_TIMEOUT_S 必须在 0–300 秒之间")
+        return self
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _validate_trusted_proxies(cls, value: str) -> str:
+        """在**构造期**把 CIDR 解析一遍。
+
+        写错的网段（`10.0.0.1/33`、`proxy`）如果留到请求期才炸，就是每个请求都
+        异常一次；而更糟的一种写法是"解析失败就当作信任所有人"。这里让启动直接失败。
+        错误消息只给**位置序号**，不回显值 —— 它可能是不该出现在日志里的内网拓扑。
+        """
+        raw = (value or "").strip()
+        if not raw:
+            return ""
+        for index, item in enumerate(raw.split(","), start=1):
+            entry = item.strip()
+            if not entry:
+                raise ValueError(f"TRUSTED_PROXIES 第 {index} 项为空（逗号分隔，不要留空项）")
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TRUSTED_PROXIES 第 {index} 项不是合法的 IP 或 CIDR"
+                ) from exc
+        return ",".join(item.strip() for item in raw.split(","))
+
+    @model_validator(mode="after")
+    def _guard_production_baseline(self) -> Settings:
+        """生产环境的**底线配置**缺失时拒绝启动（Phase 14）。
+
+        这里不重复 `_guard_development_identity` / `_guard_cookie_security` 的判断，
+        只补两件"配错了会静默降级"的事：
+
+        1. 没有 `DATABASE_URL` —— 应用能起来、`/health` 报 `not_configured`，
+           然后所有业务接口 500。生产环境带着一个永远不可用的数据库启动，
+           不是"降级可用"，是"看起来在线"。
+        2. `CORS_ORIGINS` 还是开发默认值（`http://localhost:3000`）——
+           写操作要过 `Origin` 白名单，真实域名不在里面就是**全站写操作 403**；
+           而如果真实域名恰好被加进去、localhost 又留着，等于允许本机页面跨站写。
+           两者都该在启动时暴露，而不是等用户点"保存"。
+        """
+        if self.app_env is not AppEnv.production:
+            return self
+
+        if not self.database_configured:
+            raise ValueError("生产环境必须配置 DATABASE_URL：不能以'数据库未配置'状态启动")
+
+        origins = self.cors_origin_list
+        if not origins:
+            raise ValueError("生产环境必须显式配置 CORS_ORIGINS（写操作的 Origin 白名单）")
+
+        unsafe = [origin for origin in origins if not _is_production_origin(origin)]
+        if unsafe:
+            # 只报条数与要求，不回显具体值（配置值不进日志是本项目的既有约定）
+            raise ValueError(
+                f"生产环境的 CORS_ORIGINS 有 {len(unsafe)} 项不是 https 公网地址："
+                "必须写成 https://<域名>，不能是 http、localhost 或回环地址"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_worker_limits(self) -> Settings:
+        """清理 Worker 的边界同样在构造期校验。
+
+        这些值写错不会立刻报错，只会表现成"清理永远跑不完"或"每轮什么都不做"：
+        `WORKER_MAX_ITEMS_PER_RUN=0` 会让任务看起来成功但永远零清理，
+        `WORKER_BATCH_SIZE` 过大则可能一次锁住太多行。静默的错误最难查，
+        所以宁可让 Worker 启动即失败。
+        """
+        if not 1 <= self.worker_batch_size <= 1000:
+            raise ValueError("WORKER_BATCH_SIZE 必须在 1–1000 之间")
+        if not 1 <= self.worker_max_items_per_run <= 10000:
+            raise ValueError("WORKER_MAX_ITEMS_PER_RUN 必须在 1–10000 之间")
+        # 刻意**不要求** MAX_ITEMS >= BATCH_SIZE：每批实际取
+        # `min(BATCH_SIZE, 剩余额度)`（Phase 13），所以"上限比一批还小"是完全有效的
+        # 配置（想每轮只做一点时用它）。上一版在这里报错，等于禁掉了一个正确用法。
+        if not 1 <= self.worker_run_deadline_s <= 3600:
+            raise ValueError("WORKER_RUN_DEADLINE_S 必须在 1–3600 秒之间")
+        if not 10 <= self.worker_interval_s <= 86400:
+            raise ValueError("WORKER_INTERVAL_S 必须在 10–86400 秒之间")
+        if not 1 <= self.worker_file_max_attempts <= 20:
+            raise ValueError("WORKER_FILE_MAX_ATTEMPTS 必须在 1–20 之间")
+        if not 1 <= self.worker_file_backoff_base_s <= 86400:
+            raise ValueError("WORKER_FILE_BACKOFF_BASE_S 必须在 1–86400 秒之间")
+        if self.worker_file_backoff_max_s < self.worker_file_backoff_base_s:
+            raise ValueError("WORKER_FILE_BACKOFF_MAX_S 不能小于 WORKER_FILE_BACKOFF_BASE_S")
+        if not 1 <= self.worker_run_retention_days <= 365:
+            # 下限 1 天：把保留期设成 0 会删掉"刚才还在跑"的记录，
+            # 等于把观测手段本身变成故障源。
+            raise ValueError("WORKER_RUN_RETENTION_DAYS 必须在 1–365 天之间")
+        return self
+
     @field_validator("auth_hash_concurrency")
     @classmethod
     def _validate_auth_hash_concurrency(cls, value: int) -> int:
@@ -176,9 +481,56 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("max_upload_bytes")
+    @classmethod
+    def _validate_max_upload_bytes(cls, value: int) -> int:
+        """太小会把正常手机照片挡在外面，太大等于给内存放大留了口子。"""
+        if not 64 * 1024 <= value <= 20 * 1024 * 1024:
+            raise ValueError("MAX_UPLOAD_BYTES 必须在 64 KiB–20 MiB 之间")
+        return value
+
+    @field_validator("max_image_side", "max_image_pixels")
+    @classmethod
+    def _validate_positive_limits(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("图片尺寸/像素上限必须为正整数")
+        return value
+
+    @field_validator("multipart_overhead_bytes")
+    @classmethod
+    def _validate_overhead(cls, value: int) -> int:
+        """余量必须为正：为 0 时"刚好 5 MiB 的图片"会被 multipart 包装顶出上限。"""
+        if value <= 0:
+            raise ValueError("MULTIPART_OVERHEAD_BYTES 必须为正整数")
+        return value
+
+    @property
+    def upload_root(self) -> Path:
+        """上传根目录的绝对路径（相对值一律按仓库根解释，不按 CWD）。"""
+        path = Path(self.upload_dir).expanduser()
+        return path if path.is_absolute() else (_REPO_ROOT / path)
+
+    @property
+    def max_request_bytes(self) -> int:
+        """入口层允许的**实际请求体**字节数（不是 `Content-Length` 声明值）。
+
+        由文件上限派生而不是单独配置：两个独立旋钮必然漂移，而漂移的方向通常是
+        "入口比端点宽" —— 那时端点级的 413 永远等不到，超大 body 已经落到临时文件。
+        """
+        return self.max_upload_bytes + self.multipart_overhead_bytes
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """解析后的可信代理网段。构造期已校验过，这里不会抛。"""
+        return tuple(
+            ipaddress.ip_network(item.strip(), strict=False)
+            for item in self.trusted_proxies.split(",")
+            if item.strip()
+        )
 
     @property
     def database_configured(self) -> bool:
@@ -186,8 +538,14 @@ class Settings(BaseSettings):
 
     @property
     def online_model_configured(self) -> bool:
+        """在线模型是否**真的**可以发起请求。
+
+        三个条件缺一不可：端点地址、模型名、API Key。`online_model_provider`
+        只是展示用的厂商标识，不参与判定 —— 把"写了 vendor 名字"当成已配置，
+        会让一个没有地址的配置看起来可用。
+        """
         return bool(
-            self.online_model_provider and self.online_model_name and self.online_model_api_key
+            self.online_model_base_url and self.online_model_name and self.online_model_api_key
         )
 
     @property
@@ -221,6 +579,8 @@ class Settings(BaseSettings):
             "privacy_mode": self.privacy_mode.value,
             # 明确写出"当前身份来自开发注入"，避免被误读成已接入认证
             "auth_mode": self.auth_mode,
+            # 只报"配了几个网段"，不报网段本身：内网拓扑同样不该进日志
+            "trusted_proxies_configured": bool(self.trusted_proxy_networks),
         }
 
 

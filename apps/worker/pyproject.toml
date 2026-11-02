@@ -1,13 +1,19 @@
 [project]
 name = "wearmind-worker"
 version = "0.1.0"
-description = "WearMind 定时任务进程（Phase 0 占位，尚未实现任务）"
+description = "WearMind 过期数据清理 Worker（Phase 12：草稿文件 + 推荐凭据）"
 requires-python = ">=3.12,<3.14"
 
-# Phase 0 不引入 APScheduler：本进程目前只做启动说明并退出。
-# 真正的调度器在 Phase 5（每日穿搭建议）才需要，
-# 届时在此处加入 "apscheduler>=3.11,<4" 即可。
-dependencies = []
+# Phase 0 的占位已由 Phase 12 取代。刻意仍然**不引入** APScheduler / Celery /
+# Redis：本轮的任务是"每几分钟做一点清理"，一个 `Event.wait(interval)` 就够；
+# 多一个调度框架就多一套配置、注册表和"为什么它没触发"的排障方式。
+dependencies = [
+    # Worker 复用 API 的配置、模型与存储层（同一个 .env、同一套约束）。
+    # 它不 import FastAPI，也不需要 web 依赖，但复用 `app` 是最小重复的做法。
+    "wearmind-api",
+    "sqlalchemy>=2.1.6",
+    "psycopg[binary]>=3.3.6",
+]
 
 [build-system]
 requires = ["hatchling"]

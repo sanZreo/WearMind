@@ -34,6 +34,7 @@ from app.db.base import Base, TimestampMixin
 from app.models.enums import ItemCategory
 
 if TYPE_CHECKING:
+    from app.models.item_image import ItemImage
     from app.models.user import User
 
 # 从 Python 枚举生成 CHECK 值列表，保证单一事实来源
@@ -70,6 +71,14 @@ class Item(Base, TimestampMixin):
     image_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="items")
+    #: 每件衣物最多一张图（Phase 4）。`uselist=False` + 子表的 `UNIQUE(item_id)`
+    #: 两处都表达同一件事：应用层拿到的是"一个或零个"，不是列表。
+    image: Mapped[ItemImage | None] = relationship(
+        back_populates="item",
+        uselist=False,
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     def __repr__(self) -> str:  # pragma: no cover - 调试辅助
         return f"<Item id={self.id} user_id={self.user_id} name={self.name!r}>"

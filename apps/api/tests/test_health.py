@@ -76,7 +76,17 @@ def test_root_endpoint(client):
     assert body["api_prefix"] == "/api/v1"
 
 
-def test_no_agent_endpoints_yet(client):
-    """本阶段不允许出现"看似已实现"的 Agent 接口。"""
+def test_no_agent_endpoint_or_generic_model_proxy(client):
+    """Phase 8 起有了真实的 `/recommendations`，但**仍然不允许**出现：
+
+    - `agent` 之类的"看起来像已实现"的端点；
+    - 通用模型代理（`/llm`、`/completions` 这类）—— 那会把供应商地址、密钥、
+      模型配置变成客户端可传的参数，等于把服务端凭据的用法开放给外部。
+    """
     paths = client.get("/openapi.json").json()["paths"]
-    assert not any("agent" in p or "recommend" in p for p in paths)
+    assert not any("agent" in path for path in paths)
+    assert not any(
+        token in path for path in paths for token in ("/llm", "/completions", "/chat")
+    )
+    # 推荐端点是业务端点，不是模型代理：它只接受日期/场合/说明/开关
+    assert any(path.endswith("/recommendations") for path in paths)

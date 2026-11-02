@@ -172,9 +172,12 @@ def test_production_request_is_rejected(api_client, monkeypatch):
     """非开发环境 + 无正式认证 → 401，绝不回退到开发身份。"""
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DEV_USER_ENABLED", "false")
-    # 生产配置现在要求 COOKIE_SECURE=true（§9.1 / D24：否则 Settings 构造期就拒绝启动）。
-    # 本用例测的是"生产环境不接受开发身份"，与 Cookie 无关，只是把环境补成合法生产配置。
+    # 生产配置现在要求 COOKIE_SECURE=true（§9.1 / D24）、有数据库、CORS 是 https 公网地址
+    # （Phase 14）。本用例测的是"生产环境不接受开发身份"，与这三项无关，
+    # 只是把环境补成一份合法生产配置，否则请求期构造 Settings 会先失败。
     monkeypatch.setenv("COOKIE_SECURE", "true")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://wearmind:secret@localhost:5432/wm")
+    monkeypatch.setenv("CORS_ORIGINS", "https://wearmind.example.com")
 
     resp = api_client.get("/api/v1/items")
     assert resp.status_code == 401

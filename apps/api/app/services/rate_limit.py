@@ -57,6 +57,10 @@ LOGIN_IP_POLICY: Final = (10, timedelta(minutes=1))
 REGISTER_IP_POLICY: Final = (5, timedelta(hours=1))
 #: `GET /auth/csrf`：每会话每小时 60 次（计算量小，但它是"取令牌"入口）
 CSRF_SESSION_POLICY: Final = (60, timedelta(hours=1))
+#: `POST /recommendations`：每用户每分钟 20 次（Phase 8）。
+#: 单次请求会读衣柜并可能发起一次模型调用，比普通读接口贵得多；
+#: 20 次足够"改日期/换一批"地连点，又不至于让一个人占满进程的模型闸门。
+RECOMMEND_USER_POLICY: Final = (20, timedelta(minutes=1))
 
 #: 连续失败多少次之后开始退避（§11.3：连续 5 次失败）
 LOGIN_FAILURE_THRESHOLD: Final = 5
@@ -79,6 +83,7 @@ class KeyKind(StrEnum):
     login_account = "login:acct:"
     register_ip = "register:ip:"
     csrf_session = "csrf:sid:"
+    recommend_user = "recommend:uid:"
 
 
 #: key 前缀 → (limit, window)。`allow()` 按它取策略；缺一项就只能靠调用方传参，
@@ -89,6 +94,7 @@ _POLICIES: Final[dict[str, tuple[int, timedelta]]] = {
     KeyKind.login_account.value: LOGIN_IP_POLICY,  # 账号维度的窗口与 IP 一致：1 分钟
     KeyKind.register_ip.value: REGISTER_IP_POLICY,
     KeyKind.csrf_session.value: CSRF_SESSION_POLICY,
+    KeyKind.recommend_user.value: RECOMMEND_USER_POLICY,
 }
 
 
@@ -253,6 +259,7 @@ def rate_limit_key(
     ip: str | None = None,
     email: str | None = None,
     session_id: int | None = None,
+    user_id: int | None = None,
 ) -> str:
     """构造限流 key。全仓库只有这一个地方拼 key。
 
@@ -261,7 +268,12 @@ def rate_limit_key(
     """
     parts = {
         name: value
-        for name, value in (("ip", ip), ("email", email), ("session_id", session_id))
+        for name, value in (
+            ("ip", ip),
+            ("email", email),
+            ("session_id", session_id),
+            ("user_id", user_id),
+        )
         if value is not None
     }
     if len(parts) != 1:
@@ -271,6 +283,9 @@ def rate_limit_key(
         return f"{kind.value}{ip}"
     if session_id is not None:
         return f"{kind.value}{session_id}"
+    if user_id is not None:
+        # 内部自增 id 不是 PII，可以直接进 key（邮箱才必须哈希）
+        return f"{kind.value}{user_id}"
     assert email is not None  # 上一行的互斥判断已保证
     digest = hashlib.sha256(_EMAIL_KEY_DOMAIN + email.strip().lower().encode()).hexdigest()[:32]
     return f"{kind.value}{digest}"

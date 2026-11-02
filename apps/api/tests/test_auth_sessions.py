@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 from app.services.session_service import hash_session_token
 from sqlalchemy import select, text
 
@@ -293,6 +294,9 @@ def test_sessions_requires_authentication(api_client, monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DEV_USER_ENABLED", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
+    # Phase 14：生产环境还要求有数据库、CORS 是 https 公网地址，否则 Settings 构造期失败
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://wearmind:synthetic@localhost:5432/wm")
+    monkeypatch.setenv("CORS_ORIGINS", "https://wearmind.example.com")
     api_client.cookies.clear()
 
     resp = api_client.get(f"{BASE}/sessions")
@@ -315,3 +319,57 @@ def test_sessions_endpoint_write_verb_requires_origin(api_client):
 
     assert resp.status_code == 403
     assert resp.json()["error"]["code"] == "origin_not_allowed"
+
+
+# ---------------------------------------------------------------------------
+# §16.3 的最后一格：401 不得续期
+# ---------------------------------------------------------------------------
+
+
+def _last_seen(db_session, token: str):
+    return db_session.execute(
+        text("SELECT last_seen_at FROM sessions WHERE token_hash = :h"),
+        {"h": hash_session_token(token)},
+    ).scalar_one()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        # 前两格把 `last_seen_at` 拨到 30 分钟前：此时**如果**代码走了续期分支，
+        # 值一定会前进 —— 否则"不续期"与"续期了但被 5 分钟节流"会给出同一个结果，
+        # 断言就变成恒真，测不出 401 路径根本没调用续期。
+        {
+            "revoked_at": "now()",
+            "revoked_reason": "'logout'",
+            "last_seen_at": "now() - interval '30 minutes'",
+        },
+        {
+            "absolute_expires_at": "now() - interval '1 second'",
+            "last_seen_at": "now() - interval '30 minutes'",
+        },
+        # 空闲过期这一格不需要额外拨：它的 `last_seen_at` 本身就是 8 天前。
+        {"last_seen_at": "now() - interval '8 days'"},
+    ],
+    ids=["revoked", "absolute_expired", "idle_expired"],
+)
+def test_a_401_does_not_advance_last_seen_at(api_client, db_session, state):
+    """§16.1 / §16.3 的最后一格：被拒绝的请求**不得**续期，`last_seen_at` 逐字节不变。
+
+    这条在 T7 验收时只能算"间接证据"（只断言了 401 且响应里没有续期用的
+    `Max-Age=604800`）。间接的含义是：响应的头可以丢，库里的写却已经发生
+    —— §16.3 的 CSRF 那一格就是这种形态（F1）。所以这里直接读库比对值。
+    """
+    _register(api_client)
+    token = api_client.cookies.get("wm_session")
+    assert token, "前置：注册必须签发 Cookie"
+
+    _set_session_state(db_session, token, **state)
+    before = _last_seen(db_session, token)
+
+    resp = api_client.get(f"{BASE}/me")
+
+    assert resp.status_code == 401
+    assert _last_seen(db_session, token) == before, "401 的请求不得续期（last_seen_at 前进了）"
+    # 401 仍要清 Cookie（§7.2）—— 清 Cookie 与续期是两件事，前者必须保留
+    assert "max-age=0" in resp.headers.get("set-cookie", "").lower()

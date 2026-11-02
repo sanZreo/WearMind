@@ -28,6 +28,7 @@ def test_safe_summary_never_contains_key():
     dummy_key = "dummy-value-for-leak-test-only"
     s = _settings(
         online_model_provider="openai",
+        online_model_base_url="https://api.example.com/v1",
         online_model_name="gpt-vision-test",
         online_model_api_key=dummy_key,
         database_url="postgresql+psycopg://u:p@localhost:5432/db",
@@ -39,6 +40,41 @@ def test_safe_summary_never_contains_key():
     assert dummy_key not in rendered
     assert "p@localhost" not in rendered
     assert "api_key" not in rendered
+
+
+def test_online_model_requires_base_url_to_be_configured():
+    """Phase 7：只有模型名和 Key 不算"已配置" —— 没有端点就发不出去。"""
+    s = _settings(
+        online_model_provider="openai",
+        online_model_name="gpt-vision-test",
+        online_model_api_key="dummy-value-for-config-test",
+    )
+    assert s.online_model_configured is False
+
+
+def test_default_provider_is_fake_and_offline():
+    """默认不依赖外部 API：Fake 适配器，且不会因为有 Key 就自动联网。"""
+    from app.core.config import LLMProviderName
+
+    s = _settings()
+    assert s.llm_provider is LLMProviderName.fake
+    assert s.llm_max_retries >= 0
+    assert s.llm_max_concurrency >= 1
+
+
+def test_llm_timeouts_must_be_positive():
+    with pytest.raises(ValidationError):
+        _settings(llm_total_timeout_s=0)
+
+
+def test_connect_timeout_cannot_exceed_total():
+    with pytest.raises(ValidationError):
+        _settings(llm_connect_timeout_s=10, llm_total_timeout_s=5)
+
+
+def test_llm_concurrency_must_be_positive():
+    with pytest.raises(ValidationError):
+        _settings(llm_max_concurrency=0)
 
 
 def test_invalid_database_url_rejected():
@@ -67,7 +103,14 @@ def test_production_rejects_insecure_session_cookie():
 
 
 def test_production_accepts_secure_session_cookie():
-    s = _settings(app_env="production", cookie_secure=True)
+    # 生产环境还有两条底线（Phase 14）：必须有数据库、CORS 必须是 https 公网地址。
+    # 本条只关心 Cookie，把另外两项补成合法值。
+    s = _settings(
+        app_env="production",
+        cookie_secure=True,
+        database_url="postgresql+psycopg://wearmind:secret@localhost:5432/wearmind",
+        cors_origins="https://wearmind.example.com",
+    )
     assert s.cookie_secure is True
 
 

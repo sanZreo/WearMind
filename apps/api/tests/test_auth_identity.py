@@ -130,6 +130,9 @@ def test_401_without_cookie_does_not_send_a_clear_header(api_client, monkeypatch
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DEV_USER_ENABLED", "false")
     monkeypatch.setenv("COOKIE_SECURE", "true")
+    # Phase 14：生产环境还要求有数据库、CORS 是 https 公网地址，否则 Settings 构造期失败
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://wearmind:synthetic@localhost:5432/wm")
+    monkeypatch.setenv("CORS_ORIGINS", "https://wearmind.example.com")
     api_client.cookies.clear()
 
     resp = api_client.get(f"{BASE}/me")

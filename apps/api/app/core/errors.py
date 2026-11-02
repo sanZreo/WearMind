@@ -86,6 +86,46 @@ class DatabaseUnavailable(AppError):
     message = "数据库不可用"
 
 
+# --- 图片上传（Phase 4）------------------------------------------------------
+# 三个错误码刻意分开，因为它们对应三种不同的客户端处置：
+# 413 → 换小图重试；415 → 换格式重传；422 → 这个文件本身就是坏的（重传同一个没用）。
+# `details` 只放一个固定的 `reason` 短标签，**绝不放文件名、字节数、解码器异常文本** ——
+# 后者会回显客户端输入，前者会泄露服务器路径或大小策略的细节。
+
+
+class PayloadTooLarge(AppError):
+    """请求体或图片超出大小上限。"""
+
+    status_code = 413
+    code = "payload_too_large"
+    message = "上传内容过大"
+
+    def __init__(self, reason: str = "too_large") -> None:
+        super().__init__(details={"reason": reason})
+
+
+class UnsupportedMediaType(AppError):
+    """解码出的真实格式不在允许集合内（**不看**客户端声明的 MIME 与扩展名）。"""
+
+    status_code = 415
+    code = "unsupported_media_type"
+    message = "不支持的图片格式（仅支持 JPEG / PNG）"
+
+    def __init__(self, reason: str = "unsupported_format") -> None:
+        super().__init__(details={"reason": reason})
+
+
+class InvalidImage(AppError):
+    """文件无法被可靠解码，或尺寸/像素数越界。"""
+
+    status_code = 422
+    code = "invalid_image"
+    message = "图片无法解析"
+
+    def __init__(self, reason: str = "decode_failed") -> None:
+        super().__init__(details={"reason": reason})
+
+
 # --- 认证相关（§10 错误码表；T5 抽取，D22）----------------------------------
 # 抽取前它们是 `auth_service.py` / `routes/auth.py` 里的内联 `AppError(...)`。
 # `code` / `status_code` / `message` **逐字保留**：§10.5 的 A2/A3 断言与前端映射
@@ -169,6 +209,53 @@ class TooManyAttempts(AppError):
         super().__init__(
             headers={"Retry-After": str(retry_after)} if retry_after is not None else None
         )
+
+
+class WorkflowCancelled(AppError):
+    """同一用户又发起了一次生成，本次被取代。
+
+    409 而不是"悄悄返回旧结果"：用户看到的是"以最新一次为准"，而不是一份
+    已经不成立的搭配。
+    """
+
+    status_code = 409
+    code = "workflow_cancelled"
+    message = "这次生成已被更新的一次请求取代，请以最新结果为准"
+
+
+class WorkflowTimeout(AppError):
+    """总预算耗尽。已经在进行的模型调用可能仍在收尾，但它的结果不会被采用。"""
+
+    status_code = 504
+    code = "workflow_timeout"
+    message = "生成耗时超过上限，已中止；请重试"
+
+
+class WorkflowFailed(AppError):
+    """工作流内部失败。**不**把原因细节与堆栈给客户端，只给执行 ID 供排查。"""
+
+    status_code = 500
+    code = "workflow_failed"
+    message = "生成过程中出现服务端错误，请稍后重试"
+
+
+class FeedbackTargetNotFound(AppError):
+    """反馈目标不可验证：凭据不存在、不属于你、已过期，或这次没有那套候选。
+
+    四种情况共用一个 404 是**故意的** —— 分开描述等于给了一个探测接口。
+    """
+
+    status_code = 404
+    code = "feedback_target_not_found"
+    message = "这条推荐已经不可反馈了（可能已过期，或不属于当前账号）"
+
+
+class WorkflowInputInvalid(AppError):
+    """工作流边界复核失败（比 schema 更严的那一层）。"""
+
+    status_code = 422
+    code = "invalid_input"
+    message = "请求内容不符合要求"
 
 
 def _body(code: str, message: str, details: Any = None) -> dict[str, Any]:

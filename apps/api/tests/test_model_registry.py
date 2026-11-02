@@ -16,7 +16,21 @@ import pytest
 from app.db.base import Base
 from sqlalchemy.dialects import postgresql
 
-EXPECTED_TABLES = {"users", "items", "auth_identities", "sessions"}
+EXPECTED_TABLES = {
+    "users",
+    "items",
+    "auth_identities",
+    "sessions",
+    "item_images",
+    "preference_tags",
+    "outfits",
+    "outfit_items",
+    "draft_images",
+    "recommendation_receipts",
+    "recommendation_feedback",
+    "cleanup_tombstones",
+    "worker_runs",
+}
 
 
 def test_all_expected_tables_are_registered():
@@ -237,3 +251,110 @@ def test_sessions_has_no_secret_columns():
     assert "csrf_token" not in names
     assert "ip" not in names
     assert "last_used_ip" not in names
+
+
+# ---------------------------------------------------------------------------
+# Phase 6：preference_tags / outfits / outfit_items
+# ---------------------------------------------------------------------------
+
+
+def test_preference_tags_columns_and_constraints():
+    table = Base.metadata.tables["preference_tags"]
+
+    assert {c.name for c in table.columns} == {
+        "id",
+        "user_id",
+        "kind",
+        "label",
+        "source",
+        "created_at",
+        "updated_at",
+    }
+    # 同一用户同一类别不允许重复标签
+    assert frozenset({"user_id", "kind", "label"}) in _unique_column_sets(table)
+    assert _check_names(table) == {
+        "ck_preference_tags_kind_valid",
+        "ck_preference_tags_source_valid",
+        "ck_preference_tags_label_not_blank",
+        "ck_preference_tags_label_length",
+    }
+    col = table.c.user_id
+    (fk,) = col.foreign_keys
+    assert fk.target_fullname == "users.id"
+    assert fk.ondelete == "CASCADE"
+
+
+def test_preference_tags_label_is_bounded():
+    """标签长度上限写进列宽与 CHECK，两处都用同一个常量。"""
+    from app.models.preference import MAX_TAG_LENGTH
+
+    table = Base.metadata.tables["preference_tags"]
+    assert table.c.label.type.length == MAX_TAG_LENGTH
+    assert str(MAX_TAG_LENGTH) in _check_sqltext(table, "ck_preference_tags_label_length")
+
+
+def test_preference_tags_source_defaults_to_user_explicit():
+    """Phase 6 只产显式条目；`model_inferred` 只是预留的存储位。"""
+    col = Base.metadata.tables["preference_tags"].c.source
+    assert col.server_default is not None
+    assert "user_explicit" in str(col.server_default.arg)
+    sql = _check_sqltext(Base.metadata.tables["preference_tags"], "ck_preference_tags_source_valid")
+    assert "'model_inferred'" in sql
+
+
+def test_outfits_columns_and_worn_on_type():
+    from sqlalchemy import Date
+
+    table = Base.metadata.tables["outfits"]
+    assert {c.name for c in table.columns} == {
+        "id",
+        "user_id",
+        "worn_on",
+        "occasion",
+        "note",
+        "created_at",
+        "updated_at",
+    }
+    # 穿搭日期是 DATE，不是时间戳 —— 与 created_at 明确区分
+    assert isinstance(table.c.worn_on.type, Date)
+    assert table.c.worn_on.nullable is False
+    assert table.c.note.nullable is True
+
+    (fk,) = table.c.user_id.foreign_keys
+    assert fk.ondelete == "CASCADE"
+    assert "ck_outfits_occasion_valid" in _check_names(table)
+
+
+def test_outfit_items_snapshot_is_complete_and_item_link_is_nullable():
+    table = Base.metadata.tables["outfit_items"]
+
+    assert {c.name for c in table.columns} == {
+        "id",
+        "outfit_id",
+        "item_id",
+        "item_name",
+        "item_category",
+        "item_color",
+        "position",
+    }
+    # 快照三件套不可为空：它们是历史记录唯一的可读来源
+    for name in ("item_name", "item_category", "position"):
+        assert table.c[name].nullable is False
+    assert table.c.item_color.nullable is True
+
+    # 删衣物只置空链接，不删快照
+    assert table.c.item_id.nullable is True
+    (fk,) = table.c.item_id.foreign_keys
+    assert fk.target_fullname == "items.id"
+    assert fk.ondelete == "SET NULL"
+
+    # 删记录连带删快照
+    (outfit_fk,) = table.c.outfit_id.foreign_keys
+    assert outfit_fk.ondelete == "CASCADE"
+
+
+def test_outfit_items_unique_pairs():
+    table = Base.metadata.tables["outfit_items"]
+    uniques = _unique_column_sets(table)
+    assert frozenset({"outfit_id", "position"}) in uniques
+    assert frozenset({"outfit_id", "item_id"}) in uniques

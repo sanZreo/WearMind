@@ -69,6 +69,50 @@ _PHC_RE: Final = re.compile(
 #: `user_agent` 是客户端完全可控的，这一条不是洁癖。
 _CONTROL_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 
+#: **带凭据的 DSN**：`scheme://user:password@host`。
+#:
+#: 这是本项目最现实的一条泄漏路径：SQLAlchemy / psycopg 的连接异常会把整条 URL
+#: 拼进消息里，而这条消息经常被 `logger.exception` 连同堆栈一起打出来。主机名与库名
+#: 留着（排障要用），只把 `user:password@` 整段掩掉。
+#:
+#: 用户信息段刻意写成"不含 `/`、`@`、空白、冒号"：这样 `https://example.com/a@b`
+#: 里路径中的 `@` 不会被当成分隔符（匹配先撞上 `/` 就停）。
+_DSN_RE: Final = re.compile(
+    r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.\-]*://)(?P<userinfo>[^/@\s:]+)(?::[^/@\s]*)?@"
+)
+
+#: `password=...` / `api_key: ...` 这类**键值对**的键名。
+#:
+#: 只认这几个名字，且键名后面必须紧跟 `=` / `:`（`token_ttl=72` 不算）——
+#: 放宽成"任何含 secret 的单词"会把 `secretary` 也一起吃掉。
+_SECRET_KEY: Final = (
+    r"password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?key|"
+    r"authorization|token"
+)
+_SECRET_ASSIGN_RE: Final = re.compile(
+    rf"(?i)\b(?P<key>{_SECRET_KEY})\b(?P<sep>\s*[:=]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&\]}\"']+)"
+)
+
+#: `Bearer <token>`。JWT 与随机串都会命中。
+_BEARER_RE: Final = re.compile(r"(?i)\b(?P<scheme>bearer)\s+[A-Za-z0-9._~+/=\-]{8,}")
+
+#: OpenAI 风格的服务端密钥（`sk-...`）。出现在日志里只可能是被粘错了。
+_APIKEY_RE: Final = re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}")
+
+#: SQLAlchemy 的 `[parameters: (...)]`。
+#:
+#: 参数里装的是**用户内容**（衣物名称、邮箱、签名…）。语句本身只有表名列名，
+#: 留着有用；参数块对排障几乎没有价值，却会整段把用户输入带进日志。
+_SQL_PARAMS_RE: Final = re.compile(r"\[parameters:.*?\]", re.DOTALL)
+
+#: PostgreSQL / psycopg 的 `DETAIL:` 行。
+#:
+#: CHECK 约束失败时驱动会把**整行待插入的值**拼进 DETAIL（`行包含(20879, 446,
+#: 用户输入, ...)`），SQLAlchemy 再补一段 `[parameters: ...]`。两处都要掩：只掩后者，
+#: 用户输入照样会从驱动自己那段里漏出去。约束名在**前一行**，因此排障信息不受影响。
+_DETAIL_RE: Final = re.compile(r"(?m)^(?P<label>DETAIL:)[^\n]*")
+
 
 def email_fingerprint(email: str) -> str:
     """邮箱的稳定指纹（`sha256` 前 8 位，与 §12 的口径一致）。
@@ -90,18 +134,61 @@ def safe_text(value: str, *, max_length: int = 255) -> str:
     return cleaned[:max_length]
 
 
+def _mask_assignment(match: re.Match[str]) -> str:
+    """保留键名与分隔符，只换掉值；引号形态保持不变（否则 JSON 会变成非法）。"""
+    raw = match.group("value")
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        masked = f'"{MASK}"'
+    elif raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
+        masked = f"'{MASK}'"
+    else:
+        masked = MASK
+    return f"{match.group('key')}{match.group('sep')}{masked}"
+
+
 def redact_text(value: str) -> str:
     """对一段文本套用全部脱敏规则。顺序是刻意的。
 
-    PHC → 令牌 → 邮箱：PHC 串内部含 base64 段落，若让 43 字符规则先跑，会把
-    PHC 切成 `<token>` + 一截残渣，等于既没掩盖哈希、又留下了"参数"这一半信息。
+    1. **DSN 先跑**：它要用到 `://` 与 `@` 的结构，晚一步就可能被键值规则或邮箱
+       规则切开，剩下一段"看着已经处理过"的残渣。
+    2. **`Bearer` 早于键值对**：否则 `Authorization: Bearer <token>` 会被键值规则
+       当成"authorization 的值是 Bearer"，令牌本体反而原样留下。
+    3. **PHC 早于令牌**：PHC 串内部含 base64 段落，若让 43 字符规则先跑，会把
+       PHC 切成 `<token>` + 一截残渣，等于既没掩盖哈希、又留下了"参数"这一半信息。
+    4. **键值对早于邮箱**：`password=user@example.com` 应当整体掩掉，而不是只把
+       邮箱换成指纹。
+    5. SQLAlchemy 的 `[parameters: ...]` 最后整段换掉：它内部的引号/逗号会让前面
+       几条规则只擦掉一部分。
     """
-    redacted = _PHC_RE.sub(PHC_MASK, value)
+    return _redact(value, assignments=True)
+
+
+def redact_template(value: str) -> str:
+    """脱敏一条**含 `%` 占位符**的日志模板：跳过 `key=value` 规则。
+
+    `logger.info("token=%s", token)` 里那个 "值" 就是 `%s` 本身。键值规则把 `%s`
+    换成 `<redacted>` 之后，`record.getMessage()` 会抛
+    `TypeError: not all arguments converted` —— 脱敏把日志写崩了，这比泄漏更难查。
+
+    `%s` 被真实参数替换之后，最终文本仍会过 `redact_text`（formatter 层），
+    所以跳过这一条不会漏。
+    """
+    return _redact(value, assignments=False)
+
+
+def _redact(value: str, *, assignments: bool) -> str:
+    redacted = _DSN_RE.sub(lambda m: f"{m.group('scheme')}{MASK}@", value)
+    redacted = _BEARER_RE.sub(lambda m: f"{m.group('scheme')} {MASK}", redacted)
+    if assignments:
+        redacted = _SECRET_ASSIGN_RE.sub(_mask_assignment, redacted)
+    redacted = _APIKEY_RE.sub(MASK, redacted)
+    redacted = _PHC_RE.sub(PHC_MASK, redacted)
     redacted = _TOKEN_RE.sub(TOKEN_MASK, redacted)
     redacted = _EMAIL_RE.sub(
         lambda m: EMAIL_MASK_TEMPLATE.format(fingerprint=email_fingerprint(m.group(0))), redacted
     )
-    return redacted
+    redacted = _SQL_PARAMS_RE.sub("[parameters: " + MASK + "]", redacted)
+    return _DETAIL_RE.sub(lambda m: f"{m.group('label')} {MASK}", redacted)
 
 
 def redact_value(key: str, value: Any) -> Any:
@@ -128,13 +215,14 @@ class RedactionFilter(logging.Filter):
     之后，`JsonFormatter` 读到的已经是脱敏后的 `msg` / `args` / `extra_fields`。
 
     ⚠️ **它覆盖不到异常堆栈**：`exc_info` 由 formatter 在过滤器之后渲染。
-    这不构成已知泄漏面（本项目从不把凭据放进异常消息，`IssuedSession` /
-    `AuthIdentity` 的 `repr` 也从源头做了排除），但它确实不是"绝对安全"的，
-    所以第 1 层（源头不写）才是真正的保证。
+    因此第 2 层由两个 formatter 补上（见 `app/core/logging.py`：先 `format()` 再
+    `redact_text()`），第 3 层是 `db/session.py` 这类"把异常消息写进响应"的地方
+    自己再脱一遍。第 1 层（源头不写）仍然是真正的保证：脱敏是兜底，不是许可。
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact_text(str(record.msg))
+        # 模板用 `redact_template`：带 `%s` 的消息不能走键值规则，否则格式化会抛错
+        record.msg = redact_template(str(record.msg))
 
         if record.args:
             if isinstance(record.args, Mapping):

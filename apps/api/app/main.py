@@ -16,10 +16,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.deps import enforce_global_ip_limit
 from app.api.v1.router import api_router
 from app.api.v1.routes import health
+from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import RequestContextMiddleware
+from app.core.runtime import assert_single_process
 from app.db.session import check_database, dispose_engine
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,9 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    # 第一件事：确认这是单进程。多 worker 下进程内限流与进行中的工作流会各自
+    # 为政，而这种失效不会自己报错 —— 只能在这里拒绝启动。
+    assert_single_process()
     logger.info(
         "== %s v%s 启动，环境=%s ==",
         settings.app_name,
@@ -74,13 +79,22 @@ def create_app() -> FastAPI:
             "非开发环境调用需要身份的接口一律返回 401。"
         ),
         lifespan=lifespan,
-        docs_url="/docs",
+        # 生产环境不暴露交互式文档与 schema：它们是**未认证**的接口清单，
+        # 在受控试用里没有运维收益（排障看日志与 `/health`），却把攻击面画了出来。
+        # 需要 schema 时用 `uv run python -c "from app.main import create_app; ..."` 在
+        # 服务器上生成，不经过 HTTP。
+        docs_url=None if settings.app_env.value == "production" else "/docs",
         redoc_url=None,
-        openapi_url="/openapi.json",
+        openapi_url=None if settings.app_env.value == "production" else "/openapi.json",
     )
 
     # 中间件注册顺序：后注册的在外层。CORS 必须在最外层，
     # 否则错误响应（如 500）会缺少 CORS 头，前端只能看到网络错误。
+    #
+    # `BodySizeLimitMiddleware` 注册在最前 → 位于最内层：它读的是**原始字节**，
+    # 所以要在任何会消费 body 的东西之前；同时又在 `RequestContextMiddleware`
+    # 之内，这样 413 也走同一套访问日志与 `request_id`。
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_bytes)
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,

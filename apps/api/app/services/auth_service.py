@@ -11,6 +11,15 @@
 - 构件级服务 `session_service` 也不提交（D17），本模块调用它的 `issue()` 只拿返回值；
 - `session_renewal.renew_last_seen` 按 D8 是**唯一**例外，本模块不碰它。
 
+异常边界覆盖**整段写入**（两次 `flush` + `issue()` + `commit()`），不只是唯一约束那一步：
+`IntegrityError` 走"先回滚再按约束名映射 409"的既有路径，其余异常走"尽力回滚再上抛原件"。
+**但回滚只对"确实没提交"有效** —— `commit()` 抛错时提交结果可能是未知的（COMMIT 已到
+服务端、应答丢失），此时既不能保证没落库，也不能把它当成"注册一定失败"来处理。
+对外契约不变：这种情况仍是 500，不是 409、不是 201。**重试的结果取决于那次 COMMIT 是否
+真的落库，两种都可能**：若实际已提交，重试会撞唯一约束得到 409（账号已建）；若实际未提交，
+重试可能正常成功（201）。因此**既不能断言"重试一定 409"**（未提交时它会成功），
+**也不能断言"第一次失败 = 没建号"**（已提交时号是有的）—— 这里只能承认结果未知。
+
 为什么提交点必须在用例级：注册要三张表同生共死。`users` 有了而 `auth_identities`
 没有，就是一个"永远登不进去的空账号"；反过来让每个路由自己记得回滚，漏一次就是脏数据。
 
@@ -121,21 +130,29 @@ def register(
             )
         )
         db.flush()  # 唯一约束在这一步裁决
+
+        # 两个字段在**提交之前**取出来：取值只依赖已经 flush 的行，与 `expire_on_commit`
+        # 的配置无关。应用与测试的 Session 都设成 `expire_on_commit=False`
+        # （`app/db/session.py` 的 sessionmaker），所以这里**不是**在防过期——
+        # 目的是让"取响应字段"不依赖那个配置，也不在提交之后多一次 SELECT。
+        public_id = user.public_id
+        resolved_display_name = user.display_name
+
+        issued = issue(db, user_id=user.id, user_agent=user_agent)
+        db.commit()
     except IntegrityError as exc:
-        # 先回滚再转换：不回滚的话，那条半成品 `users` 行会跟着调用方的
-        # 下一次 commit 悄悄落库（D23、"不留孤儿 users 行"）
-        db.rollback()
+        # 先回滚再转换（D23）：不回滚的话，那条半成品 `users` 行会跟着调用方的
+        # 下一次 commit 悄悄落库 —— 一个"永远登不进去的空账号"。
+        _safe_rollback(db)
         if is_email_taken(exc):
             raise EmailTaken() from exc
         raise
-
-    # commit 之后 SQLAlchemy 会默认让实例过期，之后再读属性会触发额外 SELECT，
-    # 因此先把响应需要的两个字段取出来
-    public_id = user.public_id
-    resolved_display_name = user.display_name
-
-    issued = issue(db, user_id=user.id, user_agent=user_agent)
-    db.commit()
+    except Exception:
+        # 除唯一约束外的任何失败（`issue()` 的 INSERT、`commit()` 本身、连接中断……）
+        # 同样先尽力回滚再上抛原始异常。**这里不把异常翻译成业务错误**：注册失败
+        # 只可能是"服务器没做完"，对外仍是 500，契约不变。
+        _safe_rollback(db)
+        raise
 
     # 只记 public_id：邮箱是个人数据（§12.1），口令与哈希永不进日志。
     # §12 的表格**没有**定义注册事件（注册后紧跟自动登录，由 `auth.login.success`
@@ -419,6 +436,38 @@ def is_email_taken(exc: IntegrityError) -> bool:
     让真正的故障隐藏在一个业务错误后面。
     """
     return violated_constraint(exc) == EMAIL_TAKEN_CONSTRAINT
+
+
+def _safe_rollback(db: DbSession) -> None:
+    """尽力回滚；**回滚自身失败时只记一行日志，绝不覆盖原始异常**。
+
+    为什么必须包一层：`commit()` 因连接断开而失败时，`rollback()` 往往也会失败
+    （连接已经不可用）。若让它直接上抛，调用方拿到的是"回滚也失败了"，
+    而"注册究竟为什么失败"这个原始成因当场丢失 —— 排障方向会被带偏到一个
+    与故障无关的地方。
+
+    ## 这里**不**承诺什么
+
+    回滚只对"确实没提交"的情况有效。`commit()` 抛错时提交结果可能已经落库
+    （COMMIT 已送达服务端、应答在返回途中丢失），此时回滚无事可做，本函数
+    也不会知道 —— 它只保证"尽力清理并在失败时保持安静"。
+
+    ## 为什么先回滚再判 `is_email_taken`
+
+    `IntegrityError` 对象自身携带 psycopg 的 `diag`，回滚不会销毁它；而"先判后滚"
+    会在判完之后、回滚之前留一个可能再次失败的窗口。顺序按 D23 的原文：
+    **先 `rollback()`、再转换**。
+    """
+    try:
+        db.rollback()
+    except Exception:  # noqa: BLE001 - 本函数唯一的职责就是吞掉回滚失败，绝不让它覆盖原始异常
+        # **只记固定文本，不记 `exc_info`**（2026-10-30 修）：
+        # 异常消息与堆栈里可能出现 DSN、会话令牌、邮箱，而 `RedactionFilter` 覆盖不到
+        # 异常堆栈 —— `exc_info` 是 formatter 在过滤器之后渲染的（实测：同一段敏感文本
+        # 作为普通消息会被脱敏，作为异常消息则原样输出）。
+        # 排障不依赖这一行：原始异常由调用方上抛，对外 500 带着 `request_id`，
+        # 真正的成因在触发它的那层。
+        logger.warning("register rollback failed; original exception preserved (details withheld)")
 
 
 def _invalid_credentials() -> InvalidCredentials:

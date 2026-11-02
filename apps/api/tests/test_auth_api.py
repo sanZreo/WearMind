@@ -18,13 +18,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import re
+import sys
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from app.api.cookies import session_cookie_name
+from app.core import security as security_module
 from app.core.errors import AppError
+from app.core.logging import setup_logging
 from app.models import AuthIdentity, User
 from app.models.auth_session import Session as AuthSession
 from app.services import auth_service
@@ -571,6 +577,250 @@ def test_login_wrong_password_calls_verify_password_exactly_once(api_client, mon
     assert _login(api_client, email, PASSWORD + "-wrong").status_code == 401
     # 两条路径的"哈希运算次数"都是 1，只是函数不同 —— 这就是等时的来源
     assert calls == {"dummy": 0, "verify": 1}
+
+
+@pytest.mark.parametrize("scenario", ["unknown_email", "wrong_password"])
+def test_e1_exactly_one_argon2_verification_per_attempt(api_client, monkeypatch, scenario):
+    """§10.3 的 E1：一次登录尝试**恰好一次** Argon2 校验；账号不存在时校验固定 dummy PHC。
+
+    ## 为什么 spy 必须落在 `PasswordHasher.verify` 这一层
+
+    `dummy_verify()` 直接调 `_hasher.verify(_DUMMY_PHC, ...)`，**不经过**
+    `verify_password`。只 spy `verify_password`（本文件另两条用例的做法）会得到
+    "不存在路径 0 次哈希"的假象 —— 那恰好把"等时"这条保证测成假绿：真正的
+    问题是"两条路径各消耗多少 Argon2 运算"，不是"哪个函数被调用"。
+    """
+    email = _email("e1")
+    if scenario == "wrong_password":
+        assert _register(api_client, email).status_code == 201
+
+    seen: list[str] = []
+
+    class _CountingHasher:
+        """代理 `_hasher`，只记录每次 `verify` 用的 PHC。
+
+        不能直接 patch 实例属性：`argon2.PasswordHasher` 用 `__slots__`，
+        `setattr(_hasher, "verify", ...)` 会抛 "read-only"。替换模块级 `_hasher`
+        是唯一能同时覆盖 `verify_password` 与 `dummy_verify` 两条调用链的做法
+        —— 两者都读同一个模块全局。
+        """
+
+        def __init__(self, real):
+            self._real = real
+
+        def verify(self, phc: str, password: str):
+            seen.append(phc)
+            return self._real.verify(phc, password)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(security_module, "_hasher", _CountingHasher(security_module._hasher))
+
+    login_email = email if scenario == "wrong_password" else _email("ghost")
+    assert _login(api_client, login_email, PASSWORD + "-wrong").status_code == 401
+
+    assert len(seen) == 1, f"{scenario}：一次尝试做了 {len(seen)} 次 Argon2 校验"
+    if scenario == "unknown_email":
+        assert seen[0] == security_module._DUMMY_PHC, "不存在时必须校验固定的 dummy PHC"
+    else:
+        assert seen[0] != security_module._DUMMY_PHC, "存在时必须校验账号自己的 PHC"
+        assert seen[0].startswith("$argon2id$")
+
+
+@pytest.mark.parametrize("scenario", ["unknown_email", "wrong_password"])
+def test_e2_both_failure_paths_build_the_401_in_the_same_function(
+    api_client, monkeypatch, scenario
+):
+    """§10.3 的 E2：两条路径都收敛到 `_invalid_credentials()`，各**一次**。
+
+    这直接排除"存在则查库、不存在则提前 return"的分叉：如果两条路径各写一份
+    401 构造，这个计数器会有一边是 0，或者两边构造出的对象不再同源
+    —— 而"同形"正是靠"同一个函数"保证的，不是靠两处各写一遍相同参数。
+    """
+    email = _email("e2")
+    if scenario == "wrong_password":
+        assert _register(api_client, email).status_code == 201
+
+    calls = {"n": 0}
+    real_builder = auth_service._invalid_credentials
+
+    def spy_builder():
+        calls["n"] += 1
+        return real_builder()
+
+    monkeypatch.setattr(auth_service, "_invalid_credentials", spy_builder)
+
+    login_email = email if scenario == "wrong_password" else _email("ghost")
+    assert _login(api_client, login_email, PASSWORD + "-wrong").status_code == 401
+    assert calls["n"] == 1, f"{scenario}：401 由 {calls['n']} 处构造（应为同一处、恰好一次）"
+
+
+#: A5 的排除项（§10.5）：`Date` / `Content-Length` / `X-Request-ID` 天然不同；
+#: `Set-Cookie` 的差异在 §13.3 已认定合法，因此不参与比对。
+_A5_EXCLUDED_HEADERS = {"date", "content-length", "x-request-id", "set-cookie"}
+
+
+class _HeaderPairs:
+    """最小头对象：**只**提供 `multi_items()` —— 被测函数唯一依赖的接口。
+
+    刻意不用 `starlette.datastructures.Headers`：它没有 `multi_items()`，
+    而 `httpx2.Headers.items()` 会把同名多值**合并**成 `"1, 2"`（已实测，
+    见 `_comparable_headers` 的说明）。用真类造样本会掩盖这个陷阱。
+    """
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = pairs
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        return list(self._pairs)
+
+
+def _comparable_headers(resp) -> list[tuple[str, str]]:
+    """排除项之外的**全部**（名称, 值）对照项；**同名多值各占一项**。
+
+    三个刻意的选择，各对应一种会退化成假绿的写法：
+
+    - 用 `multi_items()`，而不是 `{name.lower() for name in resp.headers}` 或
+      `dict(resp.headers)`：后两者会把同名的多个头**塌成一项**。更隐蔽的是
+      `httpx2.Headers.items()` —— 它明确按"`key: 1, 2`"把重复头**合并**（本仓库
+      实测），所以"某条路径多塞一个 `WWW-Authenticate`、或第二个 `Set-Cookie`"
+      用 `items()` 永远测不出来，而那正是 A5 要抓的形态。
+    - **比到值**：只比名字时，"同名但值不同"（`Content-Type: application/json`
+      vs `text/plain`）不会红。
+    - 排序后再比较：头顺序由框架决定、与安全语义无关，按原始顺序比会变成
+      "升一次 Starlette 就红"的脆弱断言。
+    """
+    return sorted(
+        (name.lower(), value)
+        for name, value in resp.headers.multi_items()
+        if name.lower() not in _A5_EXCLUDED_HEADERS
+    )
+
+
+def test_a5_failure_paths_expose_the_same_response_headers(api_client):
+    """§10.5 的 A5：两条失败路径的响应头**名称与值逐对相同**（排除项之外）。
+
+    先做三层自检，再做真实比对 —— 否则这条用例很容易是一个"永远绿"的空断言：
+
+    ① 提取器**保留同名多值**：造两个 `X-Dup`。若有人把实现改回 `set` / `dict` /
+       `items()`，这一层立刻红；
+    ② 提取器**真的比较值**：同名不同值必须判为不等，否则"只比名字"的退化实现
+       也能通过；
+    ③ 真实响应的对照项**非空**，且响应头对象确实提供 `multi_items()`
+       （否则接口变了以后会静默退化成"比合并后的值"）。
+    """
+    duplicated = SimpleNamespace(headers=_HeaderPairs([("x-dup", "1"), ("x-dup", "2")]))
+    assert len(_comparable_headers(duplicated)) == 2, "同名多值被塌成一项：应使用 multi_items()"
+
+    same_names_different_values = SimpleNamespace(
+        headers=_HeaderPairs([("content-type", "application/json"), ("x-a", "1")])
+    )
+    other_value = SimpleNamespace(
+        headers=_HeaderPairs([("content-type", "text/plain"), ("x-a", "1")])
+    )
+    assert _comparable_headers(same_names_different_values) != _comparable_headers(other_value), (
+        "比较必须包含值，不能只比名称"
+    )
+
+    email = _email("a5")
+    assert _register(api_client, email).status_code == 201
+
+    wrong_password = _login(api_client, email, PASSWORD + "-wrong")
+    unknown_email = _login(api_client, _email("nobody"), PASSWORD + "-wrong")
+
+    assert wrong_password.status_code == unknown_email.status_code == 401
+    assert hasattr(wrong_password.headers, "multi_items"), (
+        "响应头对象必须提供 multi_items()：items() 会把同名多值合并成 '1, 2'"
+    )
+    observed = _comparable_headers(wrong_password)
+    assert observed, "排除项之外一个头都没剩下，这条断言会失去区分力"
+    assert observed == _comparable_headers(unknown_email)
+    assert "set-cookie" not in wrong_password.headers
+    assert "set-cookie" not in unknown_email.headers
+
+
+#: 文本格式里 `request_id` 的位置 —— 对应 `app/core/logging.py` 的
+#: `TEXT_FORMAT = "%(asctime)s %(levelname)-8s [%(request_id)s] %(name)s: %(message)s"`
+_TEXT_REQUEST_ID = re.compile(r"^\d{2}:\d{2}:\d{2} \w+\s+\[([^\]]+)\]")
+
+
+def _request_ids_in(lines: list[str], fmt: str) -> list[str]:
+    """从**生产格式**的实际输出行里取 `request_id`；解析不了的行（异常堆栈续行等）跳过。"""
+    ids: list[str] = []
+    for line in lines:
+        if fmt == "json":
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and "request_id" in payload:
+                ids.append(str(payload["request_id"]))
+            continue
+        match = _TEXT_REQUEST_ID.match(line)
+        if match:
+            ids.append(match.group(1))
+    return ids
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("scenario", ["unknown_email", "wrong_password"])
+def test_a4_request_id_agrees_across_body_header_and_production_log_output(
+    api_client, monkeypatch, scenario, fmt
+):
+    """§10.5 的 A4：响应体、响应头、**生产日志的实际格式化输出**三处同一个 `request_id`。
+
+    ## 为什么不再自己挂 handler（上一版的做法已废弃）
+
+    上一版用测试自建的 `logging.Handler` + 手工 `addFilter(RequestIdFilter())` 取证，
+    那证明的是"我自己挂的过滤器能写出 `request_id`"，**不是**"生产链路会输出它"：
+    `setup_logging()` 哪天漏挂 `RequestIdFilter`、或改了格式串，那条用例照样绿。
+
+    这里直接调用**生产函数** `setup_logging()` —— `create_app()` 用的就是它 ——
+    只把 `sys.stdout` 换成 `StringIO`（`StreamHandler` 在构造时绑定该流）。
+    于是被解析的文本就是生产环境会写出去的那一行：过滤器顺序（先脱敏、再补
+    `request_id`）、formatter、格式串全部是生产的那套。
+
+    ## 两条失败路径 × 两种格式
+
+    未知账号与错密码走不同分支（`dummy_verify` vs `verify_password`，前者不查库），
+    只测一条时"另一条路径没带 `request_id`"测不出来；`log_format` 是配置项
+    （`text` / `json`），只测一种等于只验一半配置。
+    """
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+
+    email = _email("a4")
+    assert _register(api_client, email).status_code == 201
+
+    try:
+        setup_logging("DEBUG", fmt)
+        login_email = email if scenario == "wrong_password" else _email("ghost")
+        resp = _login(api_client, login_email, PASSWORD + "-wrong")
+    finally:
+        root.handlers.clear()
+        root.handlers.extend(saved_handlers)
+        root.setLevel(saved_level)
+
+    assert resp.status_code == 401
+    request_id = _error(resp)["request_id"]
+    assert request_id and request_id != "-", "响应体里的 request_id 不能是占位值"
+    assert resp.headers["x-request-id"] == request_id
+
+    output = buffer.getvalue()
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert lines, "阳性对照：生产 handler 必须真的写出日志（否则下面的断言在空集上恒真）"
+    assert "auth.login.failure" in output, "阳性对照：这段输出必须来自本次失败的登录请求"
+
+    # `-` 是"不在请求上下文里"（例如 httpx 自己那条 `HTTP Request:`），它不是竞争值；
+    # 但除了它之外，出现的每一个 id 都必须是本次请求的 id —— 不放过"别的请求的 id"。
+    logged = [value for value in _request_ids_in(lines, fmt) if value != "-"]
+    assert logged, f"没从 {fmt} 输出里解析出任何 request_id：{lines[:3]}"
+    assert set(logged) == {request_id}, f"{fmt} 输出里混入了别的 request_id：{sorted(set(logged))}"
 
 
 def test_failed_login_creates_no_session(api_client, db_session):

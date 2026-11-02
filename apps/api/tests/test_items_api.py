@@ -275,9 +275,18 @@ def test_no_identity_in_production(api_client, monkeypatch):
     # 生产配置现在要求 COOKIE_SECURE=true（§9.1 / D24：否则 Settings 构造期就拒绝启动）。
     # 本用例测的是"没有身份 → 401"，与 Cookie 无关，这里只是把环境补成**合法的生产配置**。
     monkeypatch.setenv("COOKIE_SECURE", "true")
+    # Phase 14：生产环境还要求有数据库、CORS 是 https 公网地址，否则 Settings 构造期失败
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://wearmind:synthetic@localhost:5432/wm")
+    monkeypatch.setenv("CORS_ORIGINS", "https://wearmind.example.com")
 
     assert api_client.get(BASE).status_code == 401
-    assert api_client.post(BASE, json={"name": "白衬衫", "category": "top"}).status_code == 401
+    # 生产环境的 CORS_ORIGINS 必须是 https 公网地址，所以这条写请求也要带对应的 Origin
+    prod_headers = {"Origin": "https://wearmind.example.com"}
+    assert (
+        api_client.post(BASE, json={"name": "白衬衫", "category": "top"}, headers=prod_headers)
+        .status_code
+        == 401
+    )
 
 
 def test_error_responses_do_not_leak_database_details(api_client, other_user_item):

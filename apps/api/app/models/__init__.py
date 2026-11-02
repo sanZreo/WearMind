@@ -16,9 +16,28 @@ from __future__ import annotations
 from app.db.base import Base, TimestampMixin
 from app.models.auth_identity import AuthIdentity
 from app.models.auth_session import Session
-from app.models.enums import ItemCategory
+from app.models.cleanup_tombstone import CleanupTombstone
+from app.models.draft_image import DraftImage
+from app.models.enums import (
+    CleanupKind,
+    CleanupState,
+    FeedbackReason,
+    FeedbackVerdict,
+    ImageContentType,
+    ItemCategory,
+    OutfitOccasion,
+    PreferenceKind,
+    PreferenceSource,
+    WorkerRunStatus,
+    WorkerTaskName,
+)
 from app.models.item import Item
+from app.models.item_image import ItemImage
+from app.models.outfit import Outfit, OutfitItem
+from app.models.preference import PreferenceTag
+from app.models.recommendation import RecommendationFeedback, RecommendationReceipt
 from app.models.user import User
+from app.models.worker_run import WorkerRun
 
 #: ⚠️ `Session` 这个名字与 `sqlalchemy.orm.Session` 同名（表名 `sessions`，
 #: 类名按设计文档 §15 就叫 `Session`）。同时需要两者的模块必须显式重命名其中一个，
@@ -27,9 +46,28 @@ from app.models.user import User
 __all__ = [
     "AuthIdentity",
     "Base",
+    "CleanupKind",
+    "CleanupState",
+    "CleanupTombstone",
+    "DraftImage",
+    "FeedbackReason",
+    "FeedbackVerdict",
+    "ImageContentType",
     "Item",
     "ItemCategory",
+    "ItemImage",
+    "Outfit",
+    "OutfitItem",
+    "OutfitOccasion",
+    "PreferenceKind",
+    "PreferenceSource",
+    "PreferenceTag",
+    "RecommendationFeedback",
+    "RecommendationReceipt",
     "Session",
     "TimestampMixin",
     "User",
+    "WorkerRun",
+    "WorkerRunStatus",
+    "WorkerTaskName",
 ]

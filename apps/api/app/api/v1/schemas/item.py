@@ -113,3 +113,19 @@ class ItemListResponse(BaseModel):
     total: int = Field(description="当前用户衣物总数（用于分页）")
     limit: int
     offset: int
+
+
+class ItemImageRead(BaseModel):
+    """衣物图片的元数据（**不含**存储键与任何路径）。
+
+    刻意不返回 `storage_key`：它是"能定位文件"的信息。客户端要取图只需要
+    `GET /items/{item_id}/image`，让 URL 里只有"哪件衣服"，没有"哪个文件"。
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    item_id: int
+    content_type: str = Field(description="解码得到的真实类型（image/jpeg 或 image/png）")
+    byte_size: int = Field(description="重编码后的字节数")
+    width: int
+    height: int

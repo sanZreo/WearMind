@@ -94,7 +94,21 @@ def database_url() -> str:
 #: 迁移必须建出的表。缺少任何一张就 skip，而不是让测试以 `UndefinedTable` 报错 ——
 #: 后者会伪装成"代码有 bug"，把"迁移没跑"这个真实原因埋掉。
 #: Phase 3 / T2 起包含两张认证表。
-REQUIRED_TABLES = {"users", "items", "auth_identities", "sessions"}
+REQUIRED_TABLES = {
+    "users",
+    "items",
+    "auth_identities",
+    "sessions",
+    "item_images",
+    "preference_tags",
+    "outfits",
+    "outfit_items",
+    "draft_images",
+    "recommendation_receipts",
+    "recommendation_feedback",
+    "cleanup_tombstones",
+    "worker_runs",
+}
 
 
 @pytest.fixture(scope="session")

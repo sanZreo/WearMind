@@ -49,11 +49,21 @@ from app.core.errors import (
     OriginNotAllowed,
     TooManyAttempts,
 )
+from app.core.proxy import parse_networks, resolve_client_ip
 from app.core.user_context import UserContext
 from app.db.session import get_session_factory
+from app.llm import LlmClient, get_llm_client
+from app.repositories.draft_image_repository import DraftImageRepository
+from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.item_repository import ItemRepository
+from app.repositories.outfit_repository import OutfitRepository
+from app.repositories.preference_repository import PreferenceRepository
+from app.repositories.receipt_repository import ReceiptRepository
 from app.services import session_service
+from app.services.draft_service import DraftService
+from app.services.feedback_service import FeedbackService
 from app.services.identity import resolve_user_context
+from app.services.image_storage import LocalImageStorage
 from app.services.rate_limit import (
     KeyKind,
     MemoryRateLimiter,
@@ -61,6 +71,8 @@ from app.services.rate_limit import (
     rate_limit_key,
 )
 from app.services.rate_limit import enforce as enforce_decision
+from app.services.recommendation_service import RecommendationService
+from app.services.workflow import WorkflowRunner
 
 
 def get_db_session() -> Iterator[Session]:
@@ -202,15 +214,22 @@ RATE_LIMITER_ATTR = "rate_limiter"
 
 
 def client_ip(request: Request) -> str:
-    """调用方 IP。
+    """调用方 IP，用于按 IP 的限流。
 
-    **只认 `request.client.host`，不读 `X-Forwarded-For`。** 后者是客户端可自由
-    设置的请求头 —— 把它当来源等于允许攻击者每发一个请求就换一个身份，按 IP 的
-    限流当场归零。反向代理场景需要信任链时，必须由代理层**覆盖**该头并在应用侧
-    显式配置可信代理，那是部署阶段的事（本次不做）。
+    **TCP 对端是唯一不可伪造的来源**；`X-Forwarded-For` 只有在对端落在
+    `TRUSTED_PROXIES` 白名单里时才采信，并且从右往左取第一个不受信地址
+    （见 `app/core/proxy.py`）。默认白名单为空 —— 直连部署下这个头完全无效，
+    客户端怎么填都换不到一个新的限流桶。
+
+    不要改用 `uvicorn --proxy-headers` 来"顺便解决"：那会把真实对端覆盖掉，
+    应用再也无法判断某个转发头是否该被相信。
     """
-    client = request.client
-    return client.host if client is not None else "unknown"
+    peer = request.client.host if request.client is not None else None
+    return resolve_client_ip(
+        peer=peer,
+        forwarded_for=request.headers.get("x-forwarded-for"),
+        networks=parse_networks(get_settings().trusted_proxies),
+    )
 
 
 def get_rate_limiter(request: Request) -> RateLimiter:
@@ -405,3 +424,159 @@ def get_item_repository(session: SessionDep, ctx: UserContextDep) -> ItemReposit
 
 
 ItemRepositoryDep = Annotated[ItemRepository, Depends(get_item_repository)]
+
+
+def get_preference_repository(session: SessionDep, ctx: UserContextDep) -> PreferenceRepository:
+    """构造一个已绑定当前用户的偏好仓储（Phase 6）。
+
+    与 `ItemRepository` 同一条边界：仓储只认 `UserContext`，路由拿不到 `user_id`。
+    """
+    return PreferenceRepository(session, ctx)
+
+
+PreferenceRepositoryDep = Annotated[PreferenceRepository, Depends(get_preference_repository)]
+
+
+def get_outfit_repository(session: SessionDep, ctx: UserContextDep) -> OutfitRepository:
+    """构造一个已绑定当前用户的穿搭仓储（Phase 6）。"""
+    return OutfitRepository(session, ctx)
+
+
+OutfitRepositoryDep = Annotated[OutfitRepository, Depends(get_outfit_repository)]
+
+
+def get_image_storage() -> LocalImageStorage:
+    """当前配置指向的本地图片存储。
+
+    每次依赖解析都新建一个轻量对象（只有根路径一个字段），不做单例缓存：
+    测试用 `monkeypatch.setenv("UPLOAD_DIR", tmp_path)` 切换目录时，
+    缓存过的实例会继续往旧目录写，而且**不会报错**。
+    """
+    return LocalImageStorage(get_settings().upload_root)
+
+
+ImageStorageDep = Annotated[LocalImageStorage, Depends(get_image_storage)]
+
+
+# ---------------------------------------------------------------------------
+# 推荐（Phase 8）
+# ---------------------------------------------------------------------------
+
+
+def get_llm_client_dep() -> LlmClient:
+    """模型调用门面。
+
+    单独抽一个依赖而不是在服务里直接 `get_llm_client()`：测试要能在**不碰配置、
+    不碰网络**的前提下换成脚本化适配器，而 `app.state` 上的单例做不到这一点。
+    """
+    return get_llm_client()
+
+
+LlmClientDep = Annotated[LlmClient, Depends(get_llm_client_dep)]
+
+
+def get_recommendation_service(
+    items: ItemRepositoryDep,
+    preferences: PreferenceRepositoryDep,
+    llm: LlmClientDep,
+    feedback: FeedbackRepositoryDep,
+    receipts: ReceiptRepositoryDep,
+) -> RecommendationService:
+    """把"读衣柜 + 读偏好 + 可选模型增强"装配成一个服务。
+
+    两个仓储都已经绑定 `UserContext`，因此这个服务没有任何"传 user_id"的入口。
+    """
+    return RecommendationService(
+        items=items,
+        preferences=preferences,
+        llm=llm,
+        settings=get_settings(),
+        feedback=feedback,
+        receipts=receipts,
+    )
+
+
+RecommendationServiceDep = Annotated[RecommendationService, Depends(get_recommendation_service)]
+
+
+# ---------------------------------------------------------------------------
+# 识别草稿（Phase 9）
+# ---------------------------------------------------------------------------
+
+
+def get_draft_image_repository(
+    session: SessionDep, ctx: UserContextDep
+) -> DraftImageRepository:
+    """构造一个已绑定当前用户的草稿资产仓储（Phase 9）。"""
+    return DraftImageRepository(session, ctx)
+
+
+DraftImageRepositoryDep = Annotated[DraftImageRepository, Depends(get_draft_image_repository)]
+
+
+def get_draft_service(
+    drafts: DraftImageRepositoryDep,
+    storage: ImageStorageDep,
+    llm: LlmClientDep,
+) -> DraftService:
+    """把"临时资产 + 视觉模型"装配成识别服务。
+
+    图片字节只在服务内部从资产读，路由拿不到路径 —— 不存在"客户端指定文件"的入口。
+    """
+    return DraftService(
+        drafts=drafts,
+        storage=storage,
+        llm=llm,
+        settings=get_settings(),
+    )
+
+
+DraftServiceDep = Annotated[DraftService, Depends(get_draft_service)]
+
+
+# ---------------------------------------------------------------------------
+# 受控工作流（Phase 10）
+# ---------------------------------------------------------------------------
+
+
+def get_workflow_runner() -> WorkflowRunner:
+    """按当前配置构造执行器。
+
+    刻意**不**做进程级单例：`deadline` 来自配置，测试要能在不重启进程的前提下
+    换一个更短的预算。构造本身只是一次对象分配，没有连接、没有 I/O。
+    """
+    return WorkflowRunner(deadline_s=get_settings().workflow_deadline_s)
+
+
+WorkflowRunnerDep = Annotated[WorkflowRunner, Depends(get_workflow_runner)]
+
+
+# ---------------------------------------------------------------------------
+# 推荐反馈（Phase 11）
+# ---------------------------------------------------------------------------
+
+
+def get_receipt_repository(session: SessionDep, ctx: UserContextDep) -> ReceiptRepository:
+    """构造一个已绑定当前用户的推荐凭据仓储。"""
+    return ReceiptRepository(session, ctx)
+
+
+ReceiptRepositoryDep = Annotated[ReceiptRepository, Depends(get_receipt_repository)]
+
+
+def get_feedback_repository(session: SessionDep, ctx: UserContextDep) -> FeedbackRepository:
+    """构造一个已绑定当前用户的反馈仓储。"""
+    return FeedbackRepository(session, ctx)
+
+
+FeedbackRepositoryDep = Annotated[FeedbackRepository, Depends(get_feedback_repository)]
+
+
+def get_feedback_service(
+    receipts: ReceiptRepositoryDep, feedback: FeedbackRepositoryDep
+) -> FeedbackService:
+    """反馈服务。两个仓储都已绑定 `UserContext`，服务里没有"指定用户"的入口。"""
+    return FeedbackService(receipts=receipts, feedback=feedback)
+
+
+FeedbackServiceDep = Annotated[FeedbackService, Depends(get_feedback_service)]
