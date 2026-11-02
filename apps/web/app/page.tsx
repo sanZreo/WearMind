@@ -5,8 +5,13 @@ import { NAV_ITEMS } from "@/lib/nav";
 const STATUS = [
   { label: "前端骨架", state: "已完成", tone: "done" as const },
   { label: "后端骨架", state: "已完成", tone: "done" as const },
-  { label: "数据库", state: "未接入", tone: "pending" as const },
-  { label: "登录与多用户", state: "未实现", tone: "idle" as const },
+  { label: "数据库", state: "已接入", tone: "done" as const },
+  { label: "登录与多用户", state: "已接入", tone: "done" as const },
+  { label: "数字衣柜", state: "可用", tone: "done" as const },
+  { label: "衣物图片", state: "可用", tone: "done" as const },
+  { label: "偏好与穿搭记录", state: "可用", tone: "done" as const },
+  { label: "穿搭推荐", state: "规则可用", tone: "done" as const },
+  { label: "天气 / 视觉理解", state: "未接入", tone: "idle" as const },
 ];
 
 const TONE_CLASS = {
@@ -16,12 +21,15 @@ const TONE_CLASS = {
 };
 
 export default function Home() {
+  // 与 `layout.tsx` 同一口径：生产环境不暴露接口文档入口（`/docs` 在生产是关闭的）。
+  const showApiDocs = process.env.NODE_ENV !== "production";
+
   return (
     <div className="mx-auto w-full max-w-5xl px-5">
       <section className="pt-16 pb-10 sm:pt-24 sm:pb-14">
         <p className="inline-flex items-center gap-2 rounded-full border border-stone-200 bg-white px-3 py-1 text-[12px] text-stone-600 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-400">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden />
-          Phase 0 · 项目骨架
+          数字衣柜 · 每日穿搭
         </p>
 
         <h1 className="mt-6 text-4xl font-medium tracking-tight sm:text-5xl">WearMind</h1>
@@ -43,14 +51,16 @@ export default function Home() {
           >
             浏览功能规划
           </a>
-          <a
-            href="http://localhost:8000/docs"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="rounded-lg border border-stone-300 px-4 py-2.5 text-[13px] font-medium text-stone-700 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-900"
-          >
-            后端接口文档 ↗
-          </a>
+          {showApiDocs ? (
+            <a
+              href="http://localhost:8000/docs"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="rounded-lg border border-stone-300 px-4 py-2.5 text-[13px] font-medium text-stone-700 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-900"
+            >
+              后端接口文档 ↗
+            </a>
+          ) : null}
         </div>
       </section>
 

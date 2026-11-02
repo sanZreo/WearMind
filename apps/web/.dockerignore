@@ -1,0 +1,21 @@
+# 前端镜像的构建上下文（apps/web）
+#
+# 不进镜像的东西：依赖与构建缓存、环境文件、本机 TS 增量缓存、开发文档。
+# `.env*` 全排除：前端只用 `NEXT_PUBLIC_*`（构建期注入），没有任何密钥该落在这里。
+
+node_modules
+.next
+out
+.turbo
+*.tsbuildinfo
+next-env.d.ts
+
+.env
+.env.*
+*.pem
+*.key
+
+AGENTS.md
+README.md
+npm-debug.log*
+.eslintcache

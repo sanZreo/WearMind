@@ -11,7 +11,7 @@ export type NavItem = {
   href: NavHref;
   label: string;
   hint: string;
-  /** 是否已实现。Phase 0 全部为 false。 */
+  /** 是否已实现（Phase 8 起：衣柜、顾问、历史、设置四项均可用）。 */
   ready: boolean;
 };
 
@@ -19,25 +19,25 @@ export const NAV_ITEMS: readonly NavItem[] = [
   {
     href: "/wardrobe",
     label: "衣柜",
-    hint: "拍照或文字添加衣物，管理你的数字衣柜",
-    ready: false,
+    hint: "登录后管理你的数字衣柜：添加衣物、上传与替换图片",
+    ready: true,
   },
   {
     href: "/advisor",
-    label: "AI 穿搭顾问",
-    hint: "结合天气、场景与偏好生成穿搭建议",
-    ready: false,
+    label: "穿搭顾问",
+    hint: "从你的衣柜里组出几套候选，说明它由什么组成",
+    ready: true,
   },
   {
     href: "/history",
     label: "穿搭历史",
-    hint: "回看每天的推荐与你的评价",
-    ready: false,
+    hint: "手动记录每天穿了什么，回看当时的搭配",
+    ready: true,
   },
   {
     href: "/settings",
     label: "设置",
-    hint: "个人偏好、模型选择与隐私模式",
-    ready: false,
+    hint: "填写你明确的风格偏好与避免事项",
+    ready: true,
   },
 ] as const;
