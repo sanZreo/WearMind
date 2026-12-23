@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* A single, deliberate light palette; system dark mode must not mix palettes. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 /*
  * 字体策略：直接使用系统字体栈，不使用 next/font/google。
  *
@@ -15,9 +18,931 @@
     Arial, sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas,
     "Courier New", monospace;
+
+  /*
+   * `stone-*` 是组件里唯一使用的"中性色"语义名。这里把它**整体映射到插画
+   * 的蓝白配色**（墨蓝文字 / 浅蓝纸面），组件不需要知道色板叫什么，
+   * 只需要知道"越大的数字越深"。
+   *
+   * 早先这里是一套绿色"工作室"色板，页面级再用 `.wm-page { --color-stone-* }`
+   * 覆盖成蓝色 —— 两套色板同时存在时，任何漏在 `.wm-page` 之外的元素
+   * （登录页的按钮、页脚、错误页）都会悄悄退回绿色。现在只有一套。
+   */
+  --color-stone-50: #f5f9ff;
+  --color-stone-100: #edf3fa;
+  --color-stone-200: #d2dce9;
+  --color-stone-300: #b9c7d9;
+  --color-stone-400: #677993;
+  --color-stone-500: #516681;
+  --color-stone-600: #455b78;
+  --color-stone-700: #374d69;
+  --color-stone-800: #2c415d;
+  --color-stone-900: #243451;
+}
+
+/*
+ * 设计令牌：插画里的天蓝纸面、墨蓝描边与柠檬黄强调色。
+ * 语义色（红 / 琥珀 / 翠绿）刻意不收进这里 —— 错误与"可交互"是两回事，
+ * 不能跟着主题一起换。
+ */
+:root {
+  color-scheme: light;
+  --wm-paper: #f4f8fd;
+  --wm-surface: #ffffff;
+  --wm-surface-soft: #f3f8ff;
+  --wm-ink: #243451;
+  --wm-ink-strong: #203456;
+  --wm-muted: #52647d;
+  --wm-line: #cbd6e4;
+  --wm-border: #c4d2e2;
+  --wm-brand: #244978;
+  --wm-brand-hover: #2f5a90;
+  --wm-accent: #ffed87;
+  --wm-accent-soft: #fff5c1;
+  --wm-outline: #344c68;
+  --wm-focus: #386bb1;
+  --wm-shadow: #c3d9f3;
 }
 
 html {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+body {
+  background: var(--wm-paper);
+  color: var(--wm-ink);
+}
+
+/* 键盘可达性：所有可聚焦元素统一焦点环，不再由各页面各写一套颜色。 */
+:is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--wm-focus);
+  outline-offset: 2px;
+}
+
+/* 跳到主内容：第一个 Tab 就能拿到，视觉上只在聚焦时出现。 */
+.wm-skip-link {
+  position: absolute;
+  left: 12px;
+  top: -64px;
+  z-index: 40;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--wm-brand);
+  color: #fff;
+  font-size: 13px;
+  transition: top 0.15s;
+}
+.wm-skip-link:focus {
+  top: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 页头（漫画描边风格：选中项是柠檬黄 + 墨蓝硬阴影）
+ * -------------------------------------------------------------------------- */
+.wm-mast {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #fffffffa;
+  color: var(--wm-ink);
+  border-bottom: 1px solid #d1dae7;
+}
+.wm-mast-inner {
+  max-width: 1220px;
+  margin-inline: auto;
+  padding-inline: clamp(16px, 4vw, 50px);
+  display: flex;
+  align-items: center;
+  gap: clamp(20px, 4vw, 64px);
+  min-height: 66px;
+}
+.wm-comic-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: fit-content;
+  color: var(--wm-ink-strong);
+}
+.wm-comic-brand img { width: 48px; height: auto; }
+.wm-comic-brand b { font-size: 24px; font-weight: 750; letter-spacing: -0.06em; line-height: 1; }
+
+.wm-primary-nav { display: flex; align-items: center; gap: 5px; }
+.wm-primary-nav a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #526078;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  min-height: 40px;
+  padding: 0 11px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.wm-primary-nav a:hover { background: #f1f7ff; }
+.wm-primary-nav a[aria-current] {
+  background: var(--wm-accent);
+  color: #233a59;
+  border-color: var(--wm-outline);
+  box-shadow: 2px 2px 0 var(--wm-outline);
+  font-weight: 700;
+}
+
+.wm-mast-account { margin-left: auto; }
+.wm-mast-account :is(button, a) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  border: 1px solid #c6d0df;
+  border-radius: 20px;
+  padding-inline: 13px;
+  background: #fff;
+  color: #334462;
+}
+.wm-mast-account :is(button, a):hover { background: #eff6ff; }
+
+footer {
+  border-color: var(--wm-line);
+  background: #edf3fa;
+  color: #536580;
+}
+footer > div { max-width: 1280px; }
+
+/* --------------------------------------------------------------------------
+ * 页面通用表面
+ * -------------------------------------------------------------------------- */
+.wm-page {
+  max-width: 1240px;
+  padding-top: 32px;
+}
+.wm-page [id] { scroll-margin-top: 150px; }
+.wm-page h2 { letter-spacing: -0.2px; }
+.wm-page :is(form, section) h2 { font-size: 15px; }
+.wm-page button { cursor: pointer; }
+.wm-page button:disabled { cursor: not-allowed; }
+.wm-page :is(p, span, dd) { overflow-wrap: anywhere; }
+.wm-page :is(.flex, .grid) > * { min-width: 0; }
+.wm-page :is(section, form, article).rounded-xl,
+.wm-page .rounded-xl.border { border-radius: 20px; }
+.wm-page :is(form, section).p-4 { padding: 24px; }
+.wm-page :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select) { min-height: 42px; }
+.wm-page :is(button.bg-stone-900, button.border-stone-300) { min-height: 38px; padding-inline: 16px; border-radius: 10px; }
+.wm-page textarea { min-height: 88px; resize: vertical; }
+.wm-page input[type="checkbox"] { accent-color: var(--wm-brand); width: 16px; height: 16px; }
+.wm-page input[type="file"] { max-width: 100%; }
+.wm-page [role="dialog"] { max-height: 85dvh; overflow-y: auto; }
+
+/* 主按钮：品牌蓝。未分层规则优先于 Tailwind utilities，因此不需要 !important。 */
+.wm-page .bg-stone-900,
+.wm-page button.bg-stone-900,
+.wm-entry .bg-stone-900 {
+  background-color: var(--wm-brand);
+  color: #fff;
+}
+.wm-page .bg-stone-900:hover,
+.wm-page button.bg-stone-900:hover,
+.wm-entry .bg-stone-900:hover {
+  background-color: var(--wm-brand-hover);
+}
+
+.wm-page :is(input, select, textarea) {
+  color: #253b56;
+  background-color: #fff;
+  border-color: var(--wm-border);
+  accent-color: var(--wm-brand);
+}
+
+.wm-page-kicker { font-size: 10px; font-weight: 650; letter-spacing: 1.6px; color: #3d5d8a; }
+.wm-page-kicker span { padding: 0 10px; opacity: 0.45; }
+
+.wm-page-intro {
+  display: grid;
+  grid-template-columns: minmax(220px, 40%) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(22px, 4vw, 56px);
+  margin-bottom: 32px;
+}
+.wm-intro-wardrobe { --scene: url("/atelier-wardrobe.webp"); }
+.wm-intro-history { --scene: url("/atelier-history.webp"); }
+.wm-intro-settings { --scene: url("/atelier-settings.webp"); }
+.wm-intro-admin { --scene: url("/atelier-admin.webp"); }
+.wm-intro-art {
+  height: clamp(120px, 16vw, 210px);
+  border: 1.5px solid #284463;
+  border-radius: 5px 30px 5px 5px;
+  box-shadow: 5px 5px 0 var(--wm-shadow);
+  background: #d9eaff var(--scene) center 38% / cover no-repeat;
+}
+.wm-intro-copy { min-width: 0; }
+.wm-intro-copy h1 {
+  font-size: clamp(30px, 3.7vw, 49px);
+  font-weight: 750;
+  color: var(--wm-ink);
+  letter-spacing: -0.055em;
+  line-height: 1.2;
+}
+.wm-intro-copy p { margin-top: 10px; max-width: 52ch; line-height: 1.7; }
+.wm-intro-copy > button { margin-top: 13px; }
+
+.wm-section-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; }
+.wm-section-nav a {
+  border: 1px solid #bdcfe5;
+  border-radius: 8px;
+  padding: 9px 17px;
+  font-size: 12px;
+  color: #294c78;
+  background: #fff;
+  transition: background 0.15s;
+}
+.wm-section-nav a:hover { background: #e3efff; }
+
+/* 空态：不再是"一个巨大的空框 + 一行小字"。 */
+.wm-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: clamp(28px, 5vw, 56px) 20px;
+  text-align: center;
+  color: var(--wm-muted);
+  font-size: 13px;
+  line-height: 1.8;
+}
+.wm-empty svg { width: 46px; height: 46px; color: #8db6e5; }
+.wm-empty strong { color: var(--wm-ink); font-size: 15px; font-weight: 650; }
+
+/* --------------------------------------------------------------------------
+ * 衣柜
+ * -------------------------------------------------------------------------- */
+.wm-wardrobe-layout { align-items: start; }
+.wm-wardrobe-sidebar { display: flex; flex-direction: column; gap: 20px; }
+.wm-wardrobe-sidebar > * { margin-block: 0; }
+/* 有衣物时列表在上；空衣柜时"添加"在上 —— 第一步永远不该排在提示之后。 */
+.wm-wardrobe-sidebar:not(.wm-sidebar-empty) > section[aria-label="衣物列表"] { order: -1; }
+
+.wm-page-wardrobe section[aria-label="衣物详情"] {
+  min-height: 440px;
+  background-image: linear-gradient(125deg, #f3f8ff, #fff 65%);
+}
+.wm-page-wardrobe section[aria-label="衣物列表"] { overflow: hidden; }
+.wm-page-wardrobe section[aria-label="衣物列表"] li button {
+  min-height: 74px;
+  border-left: 3px solid transparent;
+  padding-left: 18px;
+}
+.wm-page-wardrobe section[aria-label="衣物列表"] li button[aria-current="true"] {
+  background: var(--wm-accent-soft);
+  border-left-color: var(--wm-outline);
+}
+.wm-page-wardrobe section[aria-label="衣物列表"] li button[aria-current="true"] > span:first-child { font-weight: 600; }
+
+.wm-add-drawer > summary {
+  cursor: pointer;
+  list-style: none;
+  border: 1px dashed #7394ba;
+  border-radius: 16px;
+  padding: 20px;
+  background: #e4effc;
+  color: #234b7a;
+  font-size: 15px;
+}
+.wm-add-drawer > summary::-webkit-details-marker { display: none; }
+.wm-add-drawer > summary span { display: block; margin: 8px 0 0 23px; font-size: 11px; color: #4d6580; }
+.wm-add-drawer[open] > summary { background: #d5e6fb; }
+
+/* 搜索 + 类别筛选：只过滤"已加载"的衣物，不改变后端分页语义。 */
+.wm-filter-bar {
+  display: grid;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--wm-line);
+  background: var(--wm-surface-soft);
+}
+.wm-filter-bar input { min-height: 38px; }
+.wm-filter-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.wm-filter-chips button {
+  min-height: 30px;
+  padding: 4px 11px;
+  border: 1px solid var(--wm-border);
+  border-radius: 999px;
+  background: #fff;
+  color: #415574;
+  font-size: 12px;
+  transition: background 0.15s;
+}
+.wm-filter-chips button:hover { background: #e3efff; }
+.wm-filter-chips button[aria-pressed="true"] {
+  background: var(--wm-accent);
+  color: #27374f;
+  border-color: var(--wm-outline);
+  box-shadow: 2px 2px 0 var(--wm-outline);
+  font-weight: 650;
+}
+
+/* 破坏性操作的两步确认：按钮原位变成"确认 / 取消"，不弹窗、不跳走。 */
+.wm-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wm-confirm > span { font-size: 12px; color: #a04830; }
+
+.wm-garment-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 42px;
+  height: 50px;
+  border-radius: 12px;
+  background: #e4effc;
+  color: #4f7199;
+}
+.wm-garment-icon svg { width: 26px; height: 32px; }
+.wm-category-shoes, .wm-category-accessory { background: #fff2ba; color: #745d28; }
+
+.wm-page-history section[aria-label] > div > h2 { font-family: Georgia, serif; font-size: 22px; }
+.wm-preferences-grid > section { height: 100%; }
+
+.wm-page-settings { max-width: 1000px; }
+.wm-page-settings > section,
+.wm-page-settings :is(#personal-models, #account-security, #my-data) > section {
+  padding: 24px;
+  border: 1px solid var(--wm-line);
+  border-radius: 20px;
+  background: #fff;
+}
+.wm-page-admin button { flex-shrink: 0; white-space: nowrap; }
+.wm-page-admin section { scroll-margin-top: 110px; }
+.wm-page-admin #overview-heading + div { gap: 12px; }
+.wm-page-admin #overview-heading + div > div { padding: 20px; background: #fff; border-top: 3px solid #8db6e5; }
+.wm-page-admin #overview-heading + div > div p:last-child { font-size: 30px; font-family: Georgia, serif; }
+
+main > div:not(.wm-page):not(.wm-front):not(.wm-entry) { padding-bottom: 48px; }
+main > div:not(.wm-page):not(.wm-front):not(.wm-entry) > h1 { letter-spacing: -1px; }
+
+/* --------------------------------------------------------------------------
+ * 穿搭顾问
+ * -------------------------------------------------------------------------- */
+.wm-page-advisor { max-width: 1120px; color: var(--wm-ink); padding-top: clamp(22px, 4.5vw, 62px); }
+.wm-advisor-spread {
+  display: grid;
+  grid-template-columns: minmax(0, 0.96fr) minmax(0, 1fr);
+  gap: clamp(24px, 4.6vw, 68px);
+  align-items: start;
+}
+.wm-advisor-still {
+  width: 100%;
+  aspect-ratio: 1 / 1.07;
+  max-height: 575px;
+  background: #d9eaff url("/advisor-atelier.webp") center 35% / cover no-repeat;
+  border: 1.5px solid #2b4466;
+  border-radius: 5px 30px 5px 5px;
+  box-shadow: 5px 5px 0 var(--wm-shadow);
+}
+.wm-advisor-controls { min-width: 0; padding-block: 4px; }
+.wm-advisor-controls h1 {
+  margin: 0 0 15px;
+  font-size: clamp(32px, 3.9vw, 54px);
+  line-height: 1.2;
+  font-weight: 760;
+  letter-spacing: -0.055em;
+}
+.wm-location-fold { margin-bottom: 22px; }
+.wm-location-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 8px 12px;
+  background: #e3efff;
+  border-radius: 7px;
+  list-style: none;
+  color: #294d7d;
+  cursor: pointer;
+}
+.wm-location-fold > summary::-webkit-details-marker { display: none; }
+.wm-location-fold > summary span { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; }
+.wm-location-fold strong { font-size: 15px; }
+.wm-location-fold small { font-size: 12px; }
+.wm-location-fold .wm-weather { background: #fff; margin: 8px 0; padding: 13px 16px; border-radius: 10px; border: 1px solid #c4d4e8; }
+.wm-location-fold .wm-weather-current { display: block; padding: 8px 0; }
+.wm-location-fold .wm-weather-temperature { font-size: 32px; }
+.wm-location-fold .wm-weather button { font-size: 12px; padding: 6px 12px; }
+.wm-page-advisor form.wm-outfit-form[aria-label] {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid #b8c8dc;
+  background: transparent;
+  padding: 18px 0 0;
+}
+.wm-outfit-date { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.wm-outfit-date > span, .wm-occasion legend { color: #344968; font-weight: 650; font-size: 14px; }
+.wm-page-advisor .wm-outfit-date input {
+  width: auto;
+  max-width: 65%;
+  min-width: 0;
+  border-color: #c6d3e3;
+  background: #fff;
+  font-size: 14px;
+}
+.wm-occasion { margin-top: 18px; min-width: 0; }
+.wm-occasion-list { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.wm-occasion-list label { position: relative; min-width: 0; }
+.wm-occasion-list input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.wm-occasion-list span {
+  min-height: 40px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  color: #415574;
+  cursor: pointer;
+  border-radius: 7px;
+  background: #fff;
+  border: 1px solid var(--wm-border);
+}
+.wm-occasion-list input:checked + span {
+  background: var(--wm-accent);
+  color: #27374f;
+  border-color: var(--wm-outline);
+  font-weight: 650;
+  box-shadow: 2px 2px 0 var(--wm-outline);
+}
+.wm-occasion-list input:focus-visible + span { outline: 2px solid var(--wm-focus); outline-offset: 3px; }
+.wm-advisor-options, .wm-result-details { margin-top: 16px; border-top: 1px solid #cad5e3; padding-top: 8px; }
+.wm-page-advisor summary { cursor: pointer; }
+.wm-advisor-options summary, .wm-result-details > summary { width: fit-content; padding: 7px 0; font-size: 13px; color: var(--wm-muted); }
+.wm-page-advisor .wm-outfit-form button[type="submit"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 35px;
+  min-height: 45px;
+  border-radius: 8px;
+  font-weight: 650;
+  padding-inline: 18px;
+}
+.wm-outfit-form button[type="submit"] > span { color: var(--wm-accent); font-size: 19px; }
+.wm-page-advisor section h2.wm-result-heading { color: #293c58; font-size: 26px; font-weight: 680; letter-spacing: -0.04em; }
+.wm-weather-decision { padding: 10px 15px; border-left: 3px solid #739bcd; background: #e6f0fc; font-size: 14px; line-height: 1.7; }
+.wm-result-details[open] > p { margin: 8px 0; }
+
+/* --------------------------------------------------------------------------
+ * 天气卡片（首页与顾问页共用）
+ * -------------------------------------------------------------------------- */
+.wm-weather {
+  border: 1px solid #c3d4e6;
+  border-radius: 12px;
+  padding: 28px 32px;
+  background: #fff;
+  margin: 24px 0;
+}
+.wm-weather-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.wm-weather h2 { margin-top: 10px; font-size: 23px; font-weight: 500; letter-spacing: -0.6px; }
+.wm-weather-symbol { flex-shrink: 0; width: 54px; height: 54px; color: #ad8851; }
+.wm-weather-privacy { font-size: 11px; color: var(--wm-muted); line-height: 1.9; max-width: 780px; margin-top: 12px; }
+.wm-weather-current {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  gap: 24px;
+  padding: 24px 0;
+  margin-top: 16px;
+  border-block: 1px solid #d4deeb;
+}
+.wm-weather-city { font-size: 14px; font-weight: 600; }
+.wm-weather-temperature { font-family: Georgia, serif; font-size: 62px; line-height: 1.3; letter-spacing: -2px; }
+.wm-weather-temperature > span { font-family: var(--font-sans); font-size: 22px; letter-spacing: 0; vertical-align: super; margin-left: 4px; }
+.wm-weather-temperature small { font-family: var(--font-sans); font-size: 16px; letter-spacing: 0; margin-left: 18px; }
+.wm-weather-metrics { font-size: 12px; color: var(--wm-muted); display: flex; flex-wrap: wrap; gap: 14px; }
+.wm-weather-tip { border-left: 2px solid #95b5da; padding: 6px 0 6px 22px; }
+.wm-weather-tip > span { font-size: 10px; letter-spacing: 1px; color: var(--wm-muted); }
+.wm-weather-tip p { font-size: 15px; line-height: 1.9; margin: 8px 0; }
+.wm-weather-tip small { color: var(--wm-muted); font-size: 11px; line-height: 1.7; }
+.wm-weather-timestamp, .wm-weather-source { font-size: 10px; color: var(--wm-muted); line-height: 1.9; margin-top: 14px; }
+.wm-weather-source a { text-decoration: underline; text-underline-offset: 3px; }
+.wm-weather-actions, .wm-weather-quick { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+.wm-weather button {
+  border: 1px solid #b4c8df;
+  border-radius: 999px;
+  padding: 9px 16px;
+  font-size: 12px;
+  color: #2a4972;
+  background: #f3f8ff;
+  cursor: pointer;
+  min-height: 40px;
+  transition: background 0.15s;
+}
+.wm-weather button:hover { background: #e3efff; }
+.wm-weather button:disabled { opacity: 0.5; cursor: wait; }
+.wm-weather-actions button:first-child { background: var(--wm-brand); color: #fff; }
+.wm-weather-picker { padding-top: 18px; }
+.wm-weather-picker form { max-width: 640px; }
+.wm-weather-picker label { font-size: 11px; display: block; margin-bottom: 7px; color: var(--wm-muted); }
+.wm-weather-search { display: flex; gap: 8px; }
+.wm-weather-search input {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--wm-border);
+  border-radius: 12px;
+  font-size: 14px;
+  background: #fff;
+}
+.wm-weather-search button { flex-shrink: 0; border-radius: 12px; }
+.wm-weather-quick button { padding: 6px 16px; }
+.wm-weather-results { max-width: 640px; margin-top: 12px; border: 1px solid #cfd7c4; border-radius: 14px; overflow: hidden; }
+.wm-weather-results li + li { border-top: 1px solid var(--wm-line); }
+.wm-weather-results button { display: flex; width: 100%; text-align: left; justify-content: space-between; gap: 15px; border: 0; border-radius: 0; }
+.wm-weather-results button span { flex-shrink: 0; font-size: 10px; }
+.wm-weather-error { margin-top: 12px; font-size: 12px; line-height: 1.8; color: #a04830; }
+.wm-weather-wait { font-size: 15px; margin-top: 15px; color: var(--wm-muted); }
+
+/* --------------------------------------------------------------------------
+ * 首页与账号入口（共用插画）
+ * -------------------------------------------------------------------------- */
+.wm-front, .wm-entry {
+  width: min(1160px, 100%);
+  margin-inline: auto;
+  padding: clamp(22px, 4vw, 54px) clamp(16px, 3vw, 38px);
+}
+.wm-front-cover {
+  display: grid;
+  grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr);
+  align-items: center;
+  gap: clamp(28px, 5vw, 68px);
+}
+.wm-front-copy h1 {
+  font-size: clamp(42px, 5.6vw, 76px);
+  line-height: 1.16;
+  font-weight: 760;
+  letter-spacing: -0.06em;
+  color: #213654;
+}
+.wm-front-copy h1 span { background: linear-gradient(transparent 73%, #ffe778 73% 95%, transparent 95%); }
+.wm-front-copy p { max-width: 35ch; margin-block: 18px 22px; color: #4d627d; line-height: 1.8; font-size: 15px; }
+.wm-front-art, .wm-entry-art {
+  border: 1.5px solid #284463;
+  border-radius: 5px 30px 5px 5px;
+  box-shadow: 5px 5px 0 #bed7f1;
+}
+.wm-front-art { display: block; width: 100%; height: auto; aspect-ratio: 1.55; object-fit: cover; }
+.wm-front-actions, .wm-mode-links { display: flex; align-items: stretch; flex-wrap: wrap; gap: 10px; }
+.wm-front-actions a, .wm-mode-links a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 8px 14px;
+  border: 1px solid #9aafc8;
+  background: #fff;
+  border-radius: 7px;
+  color: #294a72;
+  font-size: 14px;
+  font-weight: 600;
+}
+.wm-front-actions a:first-child, .wm-mode-links [aria-current] {
+  color: #213754;
+  border-color: #304966;
+  background: #ffeb84;
+  box-shadow: 2px 2px 0 #314969;
+}
+.wm-front-actions a:hover, .wm-front-links a:hover { border-color: #294b78; }
+.wm-front-links { margin: 34px 0 22px; display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.wm-front-links a {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px;
+  background: #fff;
+  border: 1px solid #c2d1e3;
+  border-radius: 10px;
+}
+.wm-front-links img { flex: none; width: clamp(46px, 5vw, 74px); height: 54px; object-fit: cover; border-radius: 4px; }
+.wm-front-links strong, .wm-front-links small { display: block; }
+.wm-front-links strong { font-size: 15px; color: #283b59; }
+.wm-front-links small { margin-top: 3px; font-size: 11px; color: #516781; }
+.wm-front-links b { margin-left: auto; margin-right: 4px; color: #6687ac; }
+.wm-front .wm-weather { margin-bottom: 0; }
+
+.wm-entry {
+  max-width: 1000px;
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  align-items: center;
+  gap: clamp(24px, 5vw, 72px);
+}
+.wm-entry-art { aspect-ratio: 0.82; background: #d9eaff url("/atelier-wardrobe.webp") 45% center / cover; }
+.wm-entry-panel { min-width: 0; }
+.wm-entry-panel > img { margin-bottom: 10px; }
+.wm-entry h1 { font-size: clamp(27px, 3vw, 39px); font-weight: 720; line-height: 1.2; letter-spacing: -0.05em; margin-bottom: 18px; }
+.wm-entry .wm-entry-panel form,
+.wm-entry .wm-entry-panel > div.rounded-xl {
+  border: 1px solid #bfcfe2;
+  border-radius: 12px;
+  background: #fff;
+}
+.wm-entry .wm-entry-tabs { background: #eaf2fc; }
+.wm-entry .wm-entry-tabs button { color: #334d6e; min-height: 39px; }
+.wm-entry .wm-entry-tabs [aria-pressed="true"] {
+  border: 1px solid var(--wm-outline);
+  background: var(--wm-accent);
+  box-shadow: 2px 2px 0 var(--wm-outline);
+}
+.wm-entry .wm-entry-panel form input { min-height: 43px; border-color: #bdcfe3; }
+.wm-entry .wm-entry-panel button[type="submit"] { min-height: 43px; }
+.wm-entry-note, .wm-mode-help { margin-top: 12px; color: #536781; font-size: 12px; line-height: 1.75; }
+.wm-mode-help { margin-bottom: 12px; }
+.wm-mode-links { margin-block: 12px; gap: 7px; }
+.wm-open-result {
+  margin-top: 32px;
+  background: #fff;
+  border: 1px solid #c0d1e5;
+  border-radius: 12px;
+  padding: clamp(16px, 3vw, 28px);
+}
+.wm-open-result > p { color: #536781; font-size: 13px; line-height: 1.7; }
+.wm-page section.wm-open-result h2 { margin-block: 5px 7px; font-size: 24px; font-weight: 650; }
+.wm-open-result ul { display: flex; flex-wrap: wrap; gap: 12px 25px; margin-top: 18px; }
+.wm-open-result li { display: flex; align-items: center; gap: 10px; font-size: 14px; min-width: 0; }
+.wm-open-result li small { display: block; color: #536781; font-size: 11px; }
+.wm-open-result li span, .wm-open-result > p, .wm-open-result h2 { overflow-wrap: anywhere; }
+.wm-free-options { display: grid; gap: 10px; margin-top: 16px; font-size: 13px; color: #354e74; }
+.wm-free-options label:not(.wm-free-preference) { display: grid; gap: 4px; min-width: 0; }
+.wm-free-options select { max-width: 100%; min-height: 42px; }
+.wm-free-options a { text-decoration: underline; width: fit-content; }
+.wm-free-preference { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.wm-free-options p { line-height: 1.6; }
+.wm-location-confirm {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #c0d1e5;
+  border-radius: 10px;
+  background: var(--wm-surface-soft);
+  color: #243d60;
+  overflow-wrap: anywhere;
+}
+.wm-location-confirm strong { display: block; margin-top: 4px; }
+.wm-location-confirm .wm-weather-actions { margin-top: 10px; }
+
+/* --------------------------------------------------------------------------
+ * 响应式
+ * -------------------------------------------------------------------------- */
+@media (min-width: 1024px) {
+  .wm-page-wardrobe section[aria-label="衣物详情"] { position: sticky; top: 104px; }
+}
+
+@media (max-width: 940px) {
+  .wm-mast-inner { display: grid; grid-template-columns: 1fr auto; gap: 5px; padding-block: 8px 4px; }
+  .wm-comic-brand img { width: 37px; }
+  .wm-comic-brand b { font-size: 21px; }
+  .wm-primary-nav { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; gap: 3px; padding: 0; }
+  .wm-primary-nav a { flex: 1; flex-direction: column; justify-content: center; gap: 2px; min-height: 44px; padding: 3px; font-size: 12px; }
+  .wm-mast-account { grid-row: 1; grid-column: 2; }
+}
+
+@media (max-width: 760px) {
+  .wm-page { padding: 20px 16px 48px; }
+  .wm-page-intro { grid-template-columns: 1fr; gap: 16px; margin-bottom: 20px; }
+  .wm-intro-art { height: clamp(85px, 25vw, 150px); }
+  .wm-page-kicker { font-size: 8px; letter-spacing: 1px; }
+  .wm-page-kicker span { padding: 0 4px; }
+  .wm-page :is(form, section).p-4,
+  .wm-page-settings > section,
+  .wm-page-settings :is(#personal-models, #account-security, #my-data) > section { padding: 18px; }
+  .wm-page :is(input, select, textarea) { font-size: 16px; }
+  .wm-page button:not([role="tab"]) { min-height: 40px; }
+  .wm-page-wardrobe section[aria-label="衣物详情"] { min-height: 260px; }
+  .wm-section-nav a { padding: 8px 13px; }
+  .wm-page-admin #overview-heading + div { gap: 9px; }
+  .wm-page-admin #overview-heading + div > div { padding: 16px; }
+  .wm-page-admin #overview-heading + div > div:last-child { grid-column: span 2; }
+
+  .wm-advisor-spread { grid-template-columns: 1fr; gap: 15px; }
+  .wm-advisor-still {
+    height: clamp(116px, 32vw, 200px);
+    aspect-ratio: auto;
+    background-position: center 19%;
+    border-top-right-radius: 21px;
+    box-shadow: 3px 3px 0 var(--wm-shadow);
+  }
+  .wm-advisor-controls h1 { font-size: 32px; margin-bottom: 9px; }
+  .wm-location-fold { margin-bottom: 13px; }
+  .wm-occasion-list { gap: 7px; }
+  .wm-occasion-list span { min-height: 42px; }
+
+  .wm-weather { padding: 22px 18px; border-radius: 20px; }
+  .wm-weather h2 { font-size: 20px; line-height: 1.6; }
+  .wm-weather-symbol { width: 38px; height: 38px; }
+  .wm-weather-current { grid-template-columns: 1fr; gap: 20px; }
+  .wm-weather-temperature { font-size: 56px; }
+  .wm-weather-tip { padding-left: 15px; }
+  .wm-weather-search input { font-size: 16px; }
+  .wm-weather button { min-height: 44px; }
+
+  .wm-front-cover, .wm-entry { grid-template-columns: 1fr; gap: 18px; }
+  .wm-front-art { grid-row: 1; height: clamp(148px, 43vw, 245px); object-position: center 44%; }
+  .wm-front-copy h1 { font-size: clamp(32px, 7vw, 43px); }
+  .wm-front-copy h1 br { display: none; }
+  .wm-front-copy p { margin-block: 12px 15px; }
+  .wm-front-links { grid-template-columns: 1fr; gap: 8px; margin-block: 22px 12px; }
+  .wm-front-links img { width: 72px; height: 42px; }
+  .wm-entry-art { aspect-ratio: auto; height: clamp(98px, 28vw, 160px); background-position: center 38%; }
+  .wm-entry-panel > img { display: none; }
+  .wm-entry input { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .wm-page-intro { animation: wm-arrive 0.35s ease-out; }
+  @keyframes wm-arrive {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 内容区块（重设计新增）：统计、分布、日历、小贴士
+ * 口径写在数据旁边（例如"基于已加载的 20 条"），组件本身不替用户猜。
+ * -------------------------------------------------------------------------- */
+.wm-section {
+  border: 1px solid var(--wm-line);
+  border-radius: 20px;
+  background: var(--wm-surface);
+  padding: clamp(18px, 2.4vw, 26px);
+}
+.wm-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-bottom: 16px;
+}
+.wm-section-head > div { min-width: 0; }
+.wm-section-head h2 {
+  margin-top: 6px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--wm-ink);
+}
+.wm-section-note { font-size: 11px; color: var(--wm-muted); line-height: 1.7; }
+
+.wm-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; }
+.wm-stat {
+  display: grid;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--wm-line);
+  border-radius: 12px;
+  background: var(--wm-surface-soft);
+}
+.wm-stat-label { font-size: 11px; color: var(--wm-muted); }
+.wm-stat-value { font-family: Georgia, serif; font-size: 26px; line-height: 1.25; color: var(--wm-ink); }
+.wm-stat-hint { font-size: 10px; color: var(--wm-muted); }
+
+.wm-bars { display: grid; gap: 8px; margin-top: 14px; }
+.wm-bars li {
+  display: grid;
+  grid-template-columns: minmax(64px, 104px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: #415574;
+}
+.wm-bars-track { height: 8px; border-radius: 999px; background: #e4effc; overflow: hidden; }
+.wm-bars-fill { display: block; height: 100%; border-radius: 999px; background: #5b8fd0; }
+.wm-bars-value { min-width: 1.5em; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--wm-ink); }
+
+.wm-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.wm-chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--wm-border);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 12px;
+  color: #415574;
+}
+.wm-chips small { font-size: 10px; color: var(--wm-muted); }
+
+.wm-empty-compact { padding: 22px 16px; }
+
+/* 首页：今日仪表盘 —— 天气与"今天要做什么"并排，概览与最近记录在其右。 */
+.wm-today {
+  margin: 34px 0 22px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.wm-today > * { min-width: 0; }
+.wm-today-stack { display: grid; gap: 16px; }
+.wm-today-actions { display: grid; gap: 10px; }
+.wm-today-actions a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  padding: 10px 14px;
+  border: 1px solid #9aafc8;
+  border-radius: 8px;
+  background: #fff;
+  color: #294a72;
+  font-size: 14px;
+  font-weight: 600;
+}
+.wm-today-actions a:first-child {
+  color: #213754;
+  border-color: #304966;
+  background: #ffeb84;
+  box-shadow: 2px 2px 0 #314969;
+}
+.wm-today-actions a small { display: block; margin-top: 2px; font-size: 11px; font-weight: 400; color: #516781; }
+.wm-today-actions a:hover { border-color: #294b78; }
+
+.wm-recent-list { display: grid; gap: 8px; }
+.wm-recent-list a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--wm-line);
+  border-radius: 10px;
+  background: #fff;
+  font-size: 13px;
+  color: var(--wm-ink);
+}
+.wm-recent-list a:hover { border-color: #294b78; background: #f6faff; }
+.wm-recent-list small { flex-shrink: 0; font-size: 11px; color: var(--wm-muted); }
+
+.wm-tips { margin: 8px 0 34px; }
+.wm-tips-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.wm-tip { padding: 16px; border: 1px solid var(--wm-line); border-radius: 14px; background: #fff; }
+.wm-tip > span { font-size: 10px; font-weight: 650; letter-spacing: 1.4px; color: #3d5d8a; }
+.wm-tip h3 { margin-top: 8px; font-size: 15px; font-weight: 700; color: var(--wm-ink); }
+.wm-tip p { margin-top: 6px; font-size: 12px; line-height: 1.8; color: var(--wm-muted); }
+
+/* 历史：月历 + 统计 */
+.wm-history-insights {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.wm-calendar-head,
+.wm-calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.wm-calendar-head { margin-bottom: 6px; font-size: 11px; color: var(--wm-muted); text-align: center; }
+.wm-calendar-day {
+  display: grid;
+  place-items: center;
+  min-height: 38px;
+  aspect-ratio: 1;
+  border: 1px solid var(--wm-line);
+  border-radius: 9px;
+  background: #fff;
+  font-size: 12px;
+  color: #415574;
+}
+.wm-calendar-day[data-empty="true"] { border-style: dashed; background: transparent; color: #b9c7d9; }
+.wm-calendar-day[data-has="true"] {
+  background: var(--wm-accent-soft);
+  border-color: #e2c94f;
+  color: #4a3d12;
+  font-weight: 650;
+}
+button.wm-calendar-day[data-has="true"] { cursor: pointer; }
+.wm-calendar-day[data-today="true"] { box-shadow: inset 0 0 0 2px var(--wm-brand); }
+.wm-calendar-day[aria-current="true"] {
+  background: var(--wm-accent);
+  border-color: var(--wm-outline);
+  box-shadow: 2px 2px 0 var(--wm-outline);
+}
+.wm-calendar-nav { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--wm-ink); }
+.wm-calendar-nav button {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--wm-border);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12px;
+  color: #294c78;
+}
+.wm-calendar-nav button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+@media (max-width: 900px) {
+  .wm-today,
+  .wm-history-insights { grid-template-columns: 1fr; }
 }

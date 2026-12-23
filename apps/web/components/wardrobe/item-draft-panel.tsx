@@ -19,6 +19,7 @@
  *    文字与手动填写照常可用 —— 这是默认状态，不该让用户卡住。
  */
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -27,6 +28,7 @@ import {
   DRAFT_ORIGIN_LABELS,
   ITEM_CATEGORIES,
   NetworkError,
+  billingNote,
   request,
   type DraftAsset,
   type DraftCapability,
@@ -34,6 +36,7 @@ import {
   type Item,
   type ItemCategory,
   type ItemDraft,
+  type RecommendationModelUsage,
   type VisionDraftResult,
 } from "@/lib/api";
 
@@ -61,8 +64,25 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
   const [name, setName] = useState("");
   const [category, setCategory] = useState<ItemCategory | "">("");
   const [color, setColor] = useState("");
-  const [busy, setBusy] = useState<null | "text" | "vision" | "save">(null);
+  const [busy, setBusy] = useState<null | "text" | "vision" | "save" | "reupload">(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  /**
+   * "衣物已经建好、只是图片没传上去"。
+   *
+   * 这个状态存在的唯一目的，是**不要让同一次录入再走一遍创建**：衣物已经落库了，
+   * 再点一次"保存到衣柜"就会得到两件一模一样的衣物，而用户以为自己在修图。
+   * 所以一旦进入这个状态，主按钮就换成"重试上传图片"，创建入口被隐藏。
+   */
+  const [pendingImage, setPendingImage] = useState<{ id: number; name: string } | null>(null);
+  /**
+   * "我确认把这张照片发给这个模型"。
+   *
+   * 识别是**一次真实外发**：图片会离开这台机器。默认不勾、换图后自动取消，
+   * 就是为了让"发出去"永远由人按一次，而不是点一下"识别"就顺带发生。
+   */
+  const [sendConfirmed, setSendConfirmed] = useState(false);
+  /** 上一次识别的真实用量；只用于展示，不做任何估算。 */
+  const [usage, setUsage] = useState<RecommendationModelUsage | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   const reportError = useCallback((error: unknown, context: "draft" | "item") => {
@@ -145,6 +165,10 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
       setNotice({ tone: "error", text: "先选择一张照片（JPEG / PNG）" });
       return;
     }
+    if (!sendConfirmed) {
+      setNotice({ tone: "error", text: "请先确认这张照片可以发送给所选模型" });
+      return;
+    }
     if (capability && file.size > capability.max_asset_bytes) {
       setNotice({ tone: "error", text: "图片超过大小上限，请换一张更小的照片" });
       return;
@@ -152,6 +176,7 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
 
     setBusy("vision");
     setNotice(null);
+    setUsage(null);
     try {
       const form = new FormData();
       form.append("file", file);
@@ -166,6 +191,7 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
 
       if (result.status === "ok" && result.draft) {
         applyDraft(result.draft);
+        setUsage(result.model);
         setNotice({
           tone: "info",
           text:
@@ -186,7 +212,35 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
     } finally {
       setBusy(null);
     }
-  }, [applyDraft, busy, capability, file, reportError]);
+  }, [applyDraft, busy, capability, file, reportError, sendConfirmed]);
+
+  /** 上传图片并取回最新记录；失败返回 `null`，调用方负责提示。 */
+  const uploadImage = useCallback(async (itemId: number, chosen: File) => {
+    const form = new FormData();
+    form.append("file", chosen);
+    try {
+      await request(`/items/${itemId}/image`, { method: "POST", body: form });
+      // 上传会更新 image_ref；必须重新取一次，否则衣柜拿到的是"无图"的旧记录。
+      return await request<Item>(`/items/${itemId}`);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const resetDraftState = useCallback(() => {
+    setDraft(null);
+    setPendingImage(null);
+    setDescription("");
+    setFile(null);
+    setSendConfirmed(false);
+    setUsage(null);
+    setName("");
+    setCategory("");
+    setColor("");
+    if (fileInput.current) {
+      fileInput.current.value = "";
+    }
+  }, []);
 
   const save = useCallback(async () => {
     if (busy !== null) return;
@@ -219,37 +273,52 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
     }
 
     if (file) {
-      try {
-        const form = new FormData();
-        form.append("file", file);
-        await request(`/items/${created.id}/image`, { method: "POST", body: form });
-      } catch (error) {
-        // 衣物已经建好了：如实说"图片没传上去"，不回滚、不假装成功
-        const detail =
-          error instanceof ApiError ? error.userMessageFor("image") : "图片上传失败";
+      const withImage = await uploadImage(created.id, file);
+      if (withImage === null) {
+        // 衣物已经建好了：如实说"图片没传上去"，不回滚、不假装成功，
+        // 并且**把创建入口换成重试入口**（否则再点一次会多建一件）。
+        setPendingImage({ id: created.id, name: created.name });
         setNotice({
           tone: "error",
-          text: `已保存衣物「${created.name}」，但${detail}。可以稍后在衣柜里重新上传。`,
+          text: `已保存衣物「${created.name}」，但图片没有上传成功。可以在这里重试，或稍后在衣柜里补图。`,
         });
         onCreated(created);
         setBusy(null);
         return;
       }
+      created = withImage;
     }
 
     onCreated(created);
     setNotice({ tone: "info", text: `已保存「${created.name}」到衣柜。` });
-    setDraft(null);
-    setDescription("");
-    setFile(null);
-    setName("");
-    setCategory("");
-    setColor("");
-    if (fileInput.current) {
-      fileInput.current.value = "";
-    }
+    resetDraftState();
     setBusy(null);
-  }, [busy, category, color, file, name, onCreated, reportError]);
+  }, [busy, category, color, file, name, onCreated, reportError, resetDraftState, uploadImage]);
+
+  /** 只重传图片：衣物在前一次提交里已经建好了，这里不再创建任何东西。 */
+  const retryImage = useCallback(async () => {
+    if (busy !== null) return;
+    if (!pendingImage) return;
+    if (!file) {
+      setNotice({ tone: "error", text: "照片已经不在选择框里了，请在衣柜里重新上传。" });
+      return;
+    }
+    setBusy("reupload");
+    setNotice(null);
+    const updated = await uploadImage(pendingImage.id, file);
+    if (updated === null) {
+      setNotice({
+        tone: "error",
+        text: `图片还是没有上传成功。衣物「${pendingImage.name}」已经保存，可以稍后在衣柜里再试。`,
+      });
+      setBusy(null);
+      return;
+    }
+    onCreated(updated);
+    setNotice({ tone: "info", text: `图片已补上，「${updated.name}」可以从衣柜里看到了。` });
+    resetDraftState();
+    setBusy(null);
+  }, [busy, file, onCreated, pendingImage, resetDraftState, uploadImage]);
 
   const disabled = busy !== null;
   const visionReady = capability?.available === true;
@@ -290,7 +359,12 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
               ref={fileInput}
               type="file"
               accept="image/jpeg,image/png"
-              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+              onChange={(event) => {
+                setFile(event.target.files?.[0] ?? null);
+                // 换图 = 换了一份要外发的内容，上一张的确认不能顺延
+                setSendConfirmed(false);
+                setUsage(null);
+              }}
               disabled={disabled}
               aria-label="选择照片"
               className="text-[11px] text-stone-600 file:mr-2 file:rounded-md file:border-0 file:bg-stone-100 file:px-2 file:py-1 file:text-[11px] file:text-stone-700 dark:text-stone-300 dark:file:bg-stone-800 dark:file:text-stone-200"
@@ -298,33 +372,80 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
             <button
               type="button"
               onClick={() => void recognize()}
-              disabled={disabled || !visionReady}
+              disabled={disabled || !visionReady || !file || !sendConfirmed}
               className={BUTTON_GHOST}
-              title={visionReady ? undefined : (capability?.reason ?? "正在检查识别能力")}
+              title={
+                visionReady
+                  ? file
+                    ? sendConfirmed
+                      ? undefined
+                      : "先勾选下面的确认，才发送这张照片"
+                    : "先选择一张照片"
+                  : (capability?.reason ?? "正在检查识别能力")
+              }
             >
               {busy === "vision" ? "识别中…" : "识别这张图"}
             </button>
           </div>
 
+          {file && visionReady ? (
+            <label className="mt-2 flex items-start gap-2 rounded-md bg-stone-50 px-2 py-1.5 text-[11px] leading-5 text-stone-600 dark:bg-stone-800/60 dark:text-stone-300">
+              <input
+                type="checkbox"
+                checked={sendConfirmed}
+                onChange={(event) => setSendConfirmed(event.target.checked)}
+                disabled={disabled}
+                className="mt-0.5 h-3.5 w-3.5 accent-stone-900 dark:accent-stone-100"
+                aria-label="确认发送这张照片用于识别"
+              />
+              <span>
+                我确认把这一张照片发送给{" "}
+                {capability?.provider_label ?? capability?.provider ?? "所选模型"}
+                {capability?.model ? `（${capability.model}）` : ""} 用于本次识别。
+                只发送这张图，不发送衣物、偏好或历史。
+                {capability && billingNote(capability.billing) ? (
+                  <span className="mt-0.5 block text-stone-500 dark:text-stone-400">
+                    {billingNote(capability.billing)}
+                  </span>
+                ) : null}
+              </span>
+            </label>
+          ) : null}
+
           {capability === null ? (
             <p className="mt-1.5 text-[11px] text-stone-400">正在检查识别能力…</p>
           ) : capability.available ? (
-            <p className="mt-1.5 text-[11px] leading-5 text-stone-500 dark:text-stone-400">
-              {capability.fake ? (
-                <span className="text-amber-700 dark:text-amber-400">
-                  当前接的是测试适配器：识别结果仅供参考，界面会标「测试数据」。
-                </span>
-              ) : (
-                <>
-                  识别会把这张照片发送给 {capability.provider ?? "在线模型"}
-                  {capability.model ? `（${capability.model}）` : ""}
-                  ，仅用于生成本次草稿；临时图片 {capability.asset_ttl_hours} 小时后自动失效。
-                </>
-              )}
-            </p>
+            <div className="mt-1.5 space-y-1">
+              <p className="text-[11px] leading-5 text-stone-500 dark:text-stone-400">
+                {capability.fake ? (
+                  <span className="text-amber-700 dark:text-amber-400">
+                    当前接的是测试适配器：识别结果仅供参考，界面会标「测试数据」。
+                  </span>
+                ) : (
+                  <>
+                    识别会把这张照片发送给 {capability.provider_label ?? capability.provider ?? "在线模型"}
+                    {capability.model ? `（${capability.model}）` : ""}
+                    ，仅用于生成本次草稿；临时图片 {capability.asset_ttl_hours} 小时后自动失效。
+                  </>
+                )}
+              </p>
+              {capability.vision_verified === false ? (
+                <p className="text-[11px] leading-5 text-amber-700 dark:text-amber-400">
+                  这条配置的视觉能力还没有验证过。文本连接成功不代表能看图，
+                  识别失败时请以结果为准，必要时到设置里点「测试看图」。
+                </p>
+              ) : null}
+            </div>
           ) : (
             <p className="mt-1.5 text-[11px] leading-5 text-stone-500 dark:text-stone-400">
               {capability.reason ?? "暂不可识别"}{" "}
+              {capability.reason_code &&
+              (capability.reason_code.startsWith("vision_") ||
+                capability.reason_code === "unsupported_capability") ? (
+                <Link href="/settings" className="underline">
+                  去设置选择视觉模型
+                </Link>
+              ) : null}{" "}
               <button
                 type="button"
                 onClick={() => setCapabilityTick((value) => value + 1)}
@@ -370,6 +491,17 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
               </span>
             ) : null}
           </div>
+
+          {usage ? (
+            <p className="mt-1.5 text-[11px] leading-5 text-stone-500 dark:text-stone-400">
+              识别来源：{usage.provider_label ?? usage.provider} / {usage.model}
+              {usage.latency_ms !== null ? ` · ${usage.latency_ms}ms` : ""}
+              {usage.prompt_tokens !== null || usage.completion_tokens !== null
+                ? ` · 用量 输入 ${usage.prompt_tokens ?? "—"} / 输出 ${usage.completion_tokens ?? "—"} token`
+                : ""}
+              {billingNote(usage.billing) ? ` · ${billingNote(usage.billing)}` : ""}
+            </p>
+          ) : null}
 
           <div className="mt-2 space-y-2">
             <label className="block">
@@ -438,14 +570,46 @@ export function ItemDraftPanel({ onCreated }: { onCreated: (item: Item) => void 
             </ul>
           ) : null}
 
-          <button
-            type="button"
-            onClick={() => void save()}
-            disabled={disabled}
-            className={`mt-3 w-full ${BUTTON_PRIMARY}`}
-          >
-            {busy === "save" ? "保存中…" : "保存到衣柜"}
-          </button>
+          {pendingImage ? (
+            <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10">
+              <p className="text-[12px] leading-6 text-amber-900 dark:text-amber-200">
+                衣物「{pendingImage.name}」已保存，只差图片。重试**只上传图片**，不会再建一件。
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void retryImage()}
+                  disabled={disabled}
+                  className={BUTTON_PRIMARY}
+                >
+                  {busy === "reupload" ? "上传中…" : "重试上传图片"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotice({
+                      tone: "info",
+                      text: "已保存到衣柜，可以稍后在衣柜里补图。",
+                    });
+                    resetDraftState();
+                  }}
+                  disabled={disabled}
+                  className={BUTTON_GHOST}
+                >
+                  稍后再补
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void save()}
+              disabled={disabled}
+              className={`mt-3 w-full ${BUTTON_PRIMARY}`}
+            >
+              {busy === "save" ? "保存中…" : "保存到衣柜"}
+            </button>
+          )}
         </div>
       ) : null}
     </section>

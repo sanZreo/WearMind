@@ -1,10 +1,20 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import { usePathname } from "next/navigation";
 
 import { useAuth, useLogoutAction } from "@/lib/auth";
-import { NAV_ITEMS } from "@/lib/nav";
+import { navItemsFor, type NavHref } from "@/lib/nav";
+
+const NAV_SYMBOL: Record<NavHref, string> = {
+  "/wardrobe": "M9 6a3 3 0 1 1 4 2.8V11l8 5.4a1.5 1.5 0 0 1-.8 2.7H3.8a1.5 1.5 0 0 1-.8-2.7L12 11",
+  "/advisor": "m12 2 2.4 6.7L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.3L12 2Zm7 13 1 2.6 2.5 1-2.5.9-1 2.5-.9-2.5-2.6-.9 2.6-1z",
+  "/shopping": "M6 8h12l1 12H5L6 8Zm3 0a3 3 0 0 1 6 0",
+  "/history": "M6 3h13v18H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 0v18m3-13h5m-5 4h4",
+  "/settings": "M3 7h5m5 0h8M3 17h10m5 0h3M8 4h5v6H8zm5 10h5v6h-5z",
+  "/admin": "m12 2 8 3v6c0 5-3.8 8.3-8 11-4.2-2.7-8-6-8-11V5l8-3Zm-4 9 3 3 5-6",
+};
 
 export function SiteHeader() {
   const pathname = usePathname();
@@ -12,50 +22,23 @@ export function SiteHeader() {
   const logoutAction = useLogoutAction();
 
   return (
-    <header className="sticky top-0 z-10 border-b border-stone-200/80 bg-stone-50/85 backdrop-blur-sm dark:border-stone-800 dark:bg-stone-950/85">
-      <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-5 py-3">
-        <Link href="/" className="flex shrink-0 items-center gap-2.5">
-          <span
-            aria-hidden
-            className="grid h-8 w-8 place-items-center rounded-lg bg-stone-900 text-[13px] font-medium text-stone-50 dark:bg-stone-100 dark:text-stone-900"
-          >
-            W
-          </span>
-          <span className="flex flex-col leading-none">
-            <span className="text-[15px] font-medium tracking-tight">WearMind</span>
-            <span className="mt-1 hidden text-[11px] text-stone-500 sm:block dark:text-stone-400">
-              AI 穿搭顾问
-            </span>
-          </span>
+    <header className="wm-mast">
+      <div className="wm-mast-inner">
+        <Link href="/" className="wm-comic-brand" aria-label="WearMind 首页">
+          <Image src="/wm-comic.svg" width={48} height={42} alt="" unoptimized />
+          <b>WearMind</b>
         </Link>
 
-        <div className="flex min-w-0 items-center gap-2">
-          <nav
-            aria-label="主导航"
-            className="flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
-            {NAV_ITEMS.map((item) => {
-              const active = pathname === item.href;
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  aria-current={active ? "page" : undefined}
-                  className={[
-                    "whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors sm:px-3",
-                    active
-                      ? "bg-stone-900 text-stone-50 dark:bg-stone-100 dark:text-stone-900"
-                      : "text-stone-600 hover:bg-stone-200/60 dark:text-stone-400 dark:hover:bg-stone-800",
-                  ].join(" ")}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
+        <nav aria-label="主导航" className="wm-primary-nav">
+          {navItemsFor(me?.role).map((item) => (
+            <Link key={item.href} href={item.href} aria-current={pathname === item.href || pathname.startsWith(item.href + "/") ? "page" : undefined}>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d={NAV_SYMBOL[item.href]} /></svg>
+              {item.label}
+            </Link>
+          ))}
+        </nav>
 
-          <span aria-hidden className="h-4 w-px shrink-0 bg-stone-200 dark:bg-stone-700" />
-
+        <div className="wm-mast-account">
           {status === "authenticated" ? (
             <div className="flex shrink-0 items-center gap-2">
               <span className="hidden max-w-[140px] truncate text-[12px] text-stone-500 sm:block dark:text-stone-400">

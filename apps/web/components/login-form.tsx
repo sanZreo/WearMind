@@ -6,6 +6,7 @@ import { useState } from "react";
 
 import { ApiError, NetworkError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useAuthCapabilities } from "@/lib/capabilities";
 
 type Mode = "login" | "register";
 
@@ -15,6 +16,9 @@ const FIELD =
 export function LoginForm() {
   const router = useRouter();
   const { status, me, login, register, connectionError, retry } = useAuth();
+  // 必须在下面的提前 return 之前调用（Hook 顺序），也必须在"已登录"分支之前
+  // 拿到值 —— 那个分支不渲染找回密码入口，但规则不能靠"恰好没用到"来满足。
+  const capabilities = useAuthCapabilities();
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -25,6 +29,7 @@ export function LoginForm() {
   if (status === "authenticated") {
     return (
       <div className="rounded-xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-stone-900/60">
+        <h1>我的账号</h1>
         <p className="text-[14px]">
           已登录为 <span className="font-medium">{me?.display_name || me?.email || "当前用户"}</span>
         </p>
@@ -50,11 +55,22 @@ export function LoginForm() {
       } else {
         await register(email, password, displayName);
       }
-      router.push("/wardrobe");
+      const next = new URLSearchParams(window.location.search).get("next");
+      router.push(next === "advisor-free" ? "/advisor/free" : next === "advisor" ? "/advisor" : "/wardrobe");
     } catch (caught) {
       if (caught instanceof ApiError) {
-        // 按 `auth` 上下文解释 422（口令策略 / 邮箱格式），不再落到图片文案
-        setError(caught.userMessageFor("auth"));
+        // 登录页的 401 **只有一个含义**：这次提交的凭据不成立。而 `userMessageFor`
+        // 的 401 文案是"登录已失效，请重新登录"——那是给"已登录但会话过期"的场景
+        // 准备的，放在这里会让人以为"我刚才明明登录过"，然后去翻 Cookie。
+        //
+        // 服务端刻意不区分「账号不存在 / 已停用 / 密码错误」（都是同一个
+        // `invalid_credentials`），界面也必须同样不区分 —— 否则一个文案就把
+        // 账号是否存在泄露了出去。
+        setError(
+          caught.status === 401 && mode === "login"
+            ? "邮箱或密码不正确"
+            : caught.userMessageFor("auth"),
+        );
       } else if (caught instanceof NetworkError) {
         setError("无法连接后端服务，请确认本地 API 已启动后重试");
       } else {
@@ -67,6 +83,7 @@ export function LoginForm() {
 
   return (
     <div className="space-y-3">
+      <h1>{mode === "login" ? "登录 WearMind" : "注册 WearMind"}</h1>
       {status === "unreachable" ? (
         <div
           role="status"
@@ -90,7 +107,7 @@ export function LoginForm() {
         onSubmit={handleSubmit}
         className="rounded-xl border border-stone-200 bg-white p-5 dark:border-stone-800 dark:bg-stone-900/60"
       >
-        <div className="flex gap-1 rounded-lg bg-stone-100 p-1 dark:bg-stone-800/60">
+        <div role="group" aria-label="账号入口" className="wm-entry-tabs flex gap-1 rounded-lg bg-stone-100 p-1 dark:bg-stone-800/60">
           {(["login", "register"] as const).map((value) => (
             <button
               key={value}
@@ -127,7 +144,7 @@ export function LoginForm() {
           </label>
 
           <label className="block">
-            <span className="mb-1.5 block text-[12px] text-stone-600 dark:text-stone-400">口令</span>
+            <span className="mb-1.5 block text-[12px] text-stone-600 dark:text-stone-400">密码</span>
             <input
               type="password"
               required
@@ -135,9 +152,30 @@ export function LoginForm() {
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               className={FIELD}
-              placeholder={mode === "register" ? "至少 12 位，建议用长口令" : "你的口令"}
+              placeholder={mode === "register" ? "至少 8 位，建议用长密码" : "你的密码"}
             />
           </label>
+
+          {mode === "login" ? (
+            <div className="text-right">
+              {/* 入口由能力字段控制：邮件通道没开时不提供链接，也不假装可用。
+                  直接访问 /forgot-password 会看到同一句"暂未开放，请联系管理员"。 */}
+              {capabilities.status === "ready" ? (
+                capabilities.caps.password_reset ? (
+                  <Link
+                    href="/forgot-password"
+                    className="text-[12px] text-stone-500 underline dark:text-stone-400"
+                  >
+                    忘记密码？
+                  </Link>
+                ) : (
+                  <span className="text-[12px] text-stone-400 dark:text-stone-500">
+                    密码找回暂未开放，请联系管理员
+                  </span>
+                )
+              ) : null}
+            </div>
+          ) : null}
 
           {mode === "register" ? (
             <label className="block">

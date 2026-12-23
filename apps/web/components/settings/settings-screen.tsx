@@ -7,10 +7,14 @@
  * 因此页面上也不会出现置信度、推断标签或"系统猜你喜欢"这类说法。
  */
 
+import { PageIntro } from "@/components/page-intro";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
+import { DataControls } from "@/components/settings/data-controls";
 import { FeedbackHistory } from "@/components/settings/feedback-history";
+import { ModelSettings } from "@/components/settings/model-settings";
+import { PasswordCard } from "@/components/settings/password-card";
 import { TagEditor } from "@/components/settings/tag-editor";
 import { ApiError, NetworkError, request, type Preferences } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -169,14 +173,14 @@ export function SettingsScreen() {
   const disabled = busy !== null;
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-5 pt-8 pb-16">
-      <header>
+    <div className="wm-page wm-page-settings mx-auto w-full px-5 pb-16">
+      <PageIntro kind="settings">
         <h1 className="text-2xl font-medium tracking-tight sm:text-3xl">设置</h1>
         <p className="mt-1.5 text-[13px] leading-6 text-stone-500 dark:text-stone-400">
           这里保存的是<strong className="font-medium">你本人明确填写</strong>的偏好。
           本版不会生成任何模型推断，也不会显示推断置信度。
         </p>
-      </header>
+      </PageIntro>
 
       {notice ? (
         <p
@@ -192,7 +196,11 @@ export function SettingsScreen() {
         </p>
       ) : null}
 
-      <div className="mt-6 space-y-4">
+      <nav className="wm-section-nav" aria-label="设置分区">
+        <a href="#preferences">风格偏好</a><a href="#personal-models">个人模型</a>
+        <a href="#account-security">账号安全</a><a href="#my-data">我的数据</a>
+      </nav>
+      <div id="preferences" className="wm-preferences-grid mt-6 grid gap-4 md:grid-cols-2">
         <TagEditor
           title="风格偏好"
           description="你喜欢的风格、常穿的感觉。例如：简约、通勤、日系。"
@@ -249,6 +257,12 @@ export function SettingsScreen() {
       </p>
 
       <FeedbackHistory onNotice={(text) => setNotice({ tone: "info", text })} />
+
+      <div id="personal-models"><ModelSettings /></div>
+
+      <div id="account-security"><PasswordCard /></div>
+
+      <div id="my-data"><DataControls /></div>
     </div>
   );
 }

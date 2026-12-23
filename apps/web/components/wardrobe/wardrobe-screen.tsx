@@ -1,5 +1,7 @@
 "use client";
 
+import { GarmentIcon } from "@/components/garment-icon";
+import { PageIntro } from "@/components/page-intro";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
@@ -7,19 +9,23 @@ import { ItemEditor } from "@/components/wardrobe/item-editor";
 import type { ItemPatch } from "@/components/wardrobe/item-editor";
 import { ItemDraftPanel } from "@/components/wardrobe/item-draft-panel";
 import { ItemImage } from "@/components/wardrobe/item-image";
+import { WardrobeInsights } from "@/components/wardrobe/wardrobe-insights";
 import {
   ApiError,
   ITEM_CATEGORIES,
   NetworkError,
   categoryLabel,
+  occasionLabel,
   request,
+  seasonLabel,
+  thicknessLabel,
   type ApiContext,
   type Item,
   type ItemCategory,
   type ItemImageMeta,
   type ItemList,
 } from "@/lib/api";
-import { useAuth, useLogoutAction } from "@/lib/auth";
+import { useAuth } from "@/lib/auth";
 
 /** 与服务端默认值一致；只用来省掉一次注定失败的上传，**判定仍以服务端为准**。 */
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -36,6 +42,8 @@ const BUTTON_PRIMARY =
   "rounded-lg bg-stone-900 px-3.5 py-2 text-[13px] font-medium text-stone-50 transition-opacity hover:opacity-85 disabled:opacity-50 dark:bg-stone-100 dark:text-stone-900";
 const BUTTON_GHOST =
   "rounded-lg border border-stone-300 px-3.5 py-2 text-[13px] text-stone-700 transition-colors hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800";
+const BUTTON_DANGER =
+  "rounded-lg border border-red-200 px-3.5 py-2 text-[13px] text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10";
 
 type Notice = { tone: "error" | "info"; text: string };
 type Busy = null | "create" | "upload" | "delete-image" | "delete-item" | "edit";
@@ -57,7 +65,6 @@ function isoDate(value: string): string {
 
 export function WardrobeScreen() {
   const { status, me, connectionError, retry, refresh } = useAuth();
-  const logoutAction = useLogoutAction();
 
   const [page, setPage] = useState<ItemPage | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -67,6 +74,15 @@ export function WardrobeScreen() {
   const [busy, setBusy] = useState<Busy>(null);
   const [imageVersion, setImageVersion] = useState(0);
   const [editing, setEditing] = useState(false);
+
+  /**
+   * 筛选只作用于**已经加载**的衣物：后端分页（`limit`/`offset`）与"加载更多"
+   * 的语义不变，筛选不会让用户误以为"衣柜里只有这几件"。
+   */
+  const [query, setQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<ItemCategory | "all">("all");
+  /** 破坏性操作的两步确认：`null` = 当前没有待确认的操作。 */
+  const [confirm, setConfirm] = useState<null | "item" | "image">(null);
 
   const [name, setName] = useState("");
   const [category, setCategory] = useState<ItemCategory>("top");
@@ -80,6 +96,45 @@ export function WardrobeScreen() {
   const hasMore = current !== null && current.items.length < current.total;
 
   const selected = items.find((item) => item.id === selectedId) ?? null;
+
+  const matches = useCallback((item: Item, text: string, category: ItemCategory | "all") => {
+    if (category !== "all" && item.category !== category) {
+      return false;
+    }
+    const needle = text.trim().toLowerCase();
+    if (!needle) {
+      return true;
+    }
+    return (
+      item.name.toLowerCase().includes(needle) ||
+      (item.color ?? "").toLowerCase().includes(needle) ||
+      (item.brand ?? "").toLowerCase().includes(needle) ||
+      (item.material ?? "").toLowerCase().includes(needle) ||
+      (item.season ? seasonLabel(item.season).includes(needle) : false) ||
+      categoryLabel(item.category).includes(needle)
+    );
+  }, []);
+
+  const filtered = items.filter((item) => matches(item, query, categoryFilter));
+  const categoriesInUse = ITEM_CATEGORIES.filter((entry) =>
+    items.some((item) => item.category === entry.value),
+  );
+  const filtering = query.trim() !== "" || categoryFilter !== "all";
+
+  /**
+   * 改筛选条件时顺手修正选中项：被筛掉的衣物不该继续占着右侧详情，
+   * 否则用户会对着一个列表里看不见的条目发呆。
+   */
+  function updateFilter(nextQuery: string, nextCategory: ItemCategory | "all") {
+    setQuery(nextQuery);
+    setCategoryFilter(nextCategory);
+    setConfirm(null);
+    const next = items.filter((item) => matches(item, nextQuery, nextCategory));
+    if (selectedId !== null && !next.some((item) => item.id === selectedId)) {
+      setSelectedId(next[0]?.id ?? null);
+      setEditing(false);
+    }
+  }
 
   const reportError = useCallback(
     (error: unknown, context: ApiContext = "item") => {
@@ -220,11 +275,26 @@ export function WardrobeScreen() {
     setEditing(false);
     // 新项按 `created_at` 倒序就是第一条，直接插到本地首位即可；
     // 不重载能保住"已经加载了 N 页"的位置。
-    setPage((previous) =>
-      previous
-        ? { owner: previous.owner, items: [created, ...previous.items], total: previous.total + 1 }
-        : { owner: ownerKey, items: [created], total: 1 },
-    );
+    //
+    // 但必须**按 id 去重**：图片上传失败后点"重试上传图片"会再回传同一条记录
+    // （衣物已经建好了），直接插到首位会让衣柜里出现两件"同名衣物"的幻觉。
+    setPage((previous) => {
+      if (!previous) {
+        return { owner: ownerKey, items: [created], total: 1 };
+      }
+      const exists = previous.items.some((item) => item.id === created.id);
+      if (exists) {
+        return {
+          ...previous,
+          items: previous.items.map((item) => (item.id === created.id ? created : item)),
+        };
+      }
+      return {
+        owner: previous.owner,
+        items: [created, ...previous.items],
+        total: previous.total + 1,
+      };
+    });
   }, [ownerKey]);
 
   async function handleCreate(event: React.FormEvent<HTMLFormElement>) {
@@ -325,6 +395,7 @@ export function WardrobeScreen() {
     try {
       await request<void>(`/items/${targetId}/image`, { method: "DELETE" });
       setImageVersion((value) => value + 1);
+      setConfirm(null);
       setNotice({ tone: "info", text: "图片已删除" });
       await refreshOne(targetId);
     } catch (error) {
@@ -355,6 +426,7 @@ export function WardrobeScreen() {
       );
       setSelectedId(remaining[0]?.id ?? null);
       setEditing(false);
+      setConfirm(null);
       setNotice({ tone: "info", text: "衣物已删除" });
     } catch (error) {
       reportError(error, "item");
@@ -412,54 +484,22 @@ export function WardrobeScreen() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-5xl px-5 pt-8 pb-16">
-      <header className="flex flex-wrap items-start justify-between gap-3">
+    <div className="wm-page wm-page-wardrobe mx-auto w-full px-5 pb-16">
+      <PageIntro kind="wardrobe">
         <div>
           <h1 className="text-2xl font-medium tracking-tight sm:text-3xl">我的衣柜</h1>
           <p className="mt-1.5 text-[13px] text-stone-500 dark:text-stone-400">
             共 {total} 件
             {loadedOnce && total > items.length ? ` · 已加载 ${items.length} 件` : null}
+            {filtering && items.length > 0 ? ` · 筛选出 ${filtered.length} 件` : null}
             {me?.display_name ? ` · ${me.display_name}` : me?.email ? ` · ${me.email}` : null}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void logoutAction.run()}
-          disabled={logoutAction.pending}
-          className={BUTTON_GHOST}
-        >
-          {logoutAction.pending ? "退出中…" : "退出登录"}
-        </button>
-      </header>
-
-      {logoutAction.error ? (
-        <div
-          role="alert"
-          className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-[12px] leading-6 text-red-700 dark:bg-red-500/10 dark:text-red-300"
-        >
-          {logoutAction.error}
-          <span className="ml-2 inline-flex gap-2">
-            <button
-              type="button"
-              onClick={() => void logoutAction.run()}
-              className="underline underline-offset-2"
-            >
-              重试退出
-            </button>
-            <button
-              type="button"
-              onClick={logoutAction.clearError}
-              className="underline underline-offset-2"
-            >
-              知道了
-            </button>
-          </span>
-        </div>
-      ) : null}
+      </PageIntro>
 
       {notice ? (
         <p
-          role="status"
+          role={notice.tone === "error" ? "alert" : "status"}
           className={[
             "mt-4 rounded-lg px-3 py-2 text-[12px] leading-6",
             notice.tone === "error"
@@ -471,52 +511,62 @@ export function WardrobeScreen() {
         </p>
       ) : null}
 
-      <div className="mt-6 grid gap-5 lg:grid-cols-[minmax(0,320px)_minmax(0,1fr)]">
+      <div className="wm-wardrobe-layout mt-6 grid gap-5 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]">
         {/* 左：新增 + 列表 */}
-        <div className="space-y-5">
-          <ItemDraftPanel onCreated={registerCreated} />
+        <div
+          className={[
+            "wm-wardrobe-sidebar space-y-5",
+            items.length === 0 ? "wm-sidebar-empty" : "",
+          ].join(" ")}
+        >
+          <details className="wm-add-drawer">
+            <summary>＋ 添加新衣物 <span>照片 · 文字 · 手动</span></summary>
+            <div className="space-y-4 pt-4">
+              <ItemDraftPanel onCreated={registerCreated} />
 
-          <form
-            onSubmit={handleCreate}
-            className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-stone-900/60"
-          >
-            <h2 className="text-[13px] font-medium">添加衣物</h2>
-            <div className="mt-3 space-y-2.5">
-              <input
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                maxLength={120}
-                placeholder="名称，如：白色牛津纺衬衫"
-                className={FIELD}
-                aria-label="衣物名称"
-              />
-              <div className="flex gap-2">
-                <select
-                  value={category}
-                  onChange={(event) => setCategory(event.target.value as ItemCategory)}
-                  className={FIELD}
-                  aria-label="类别"
-                >
-                  {ITEM_CATEGORIES.map((entry) => (
-                    <option key={entry.value} value={entry.value}>
-                      {entry.label}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={color}
-                  onChange={(event) => setColor(event.target.value)}
-                  maxLength={32}
-                  placeholder="颜色（可选）"
-                  className={FIELD}
-                  aria-label="颜色"
-                />
-              </div>
+              <form
+                onSubmit={handleCreate}
+                className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-stone-900/60"
+              >
+                <h2 className="text-[13px] font-medium">添加衣物</h2>
+                <div className="mt-3 space-y-2.5">
+                  <input
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    maxLength={120}
+                    placeholder="名称，如：白色牛津纺衬衫"
+                    className={FIELD}
+                    aria-label="衣物名称"
+                  />
+                  <div className="flex gap-2">
+                    <select
+                      value={category}
+                      onChange={(event) => setCategory(event.target.value as ItemCategory)}
+                      className={FIELD}
+                      aria-label="类别"
+                    >
+                      {ITEM_CATEGORIES.map((entry) => (
+                        <option key={entry.value} value={entry.value}>
+                          {entry.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={color}
+                      onChange={(event) => setColor(event.target.value)}
+                      maxLength={32}
+                      placeholder="颜色（可选）"
+                      className={FIELD}
+                      aria-label="颜色"
+                    />
+                  </div>
+                </div>
+                <button type="submit" disabled={busy !== null} className={`mt-3 w-full ${BUTTON_PRIMARY}`}>
+                  {busy === "create" ? "添加中…" : "添加"}
+                </button>
+              </form>
             </div>
-            <button type="submit" disabled={busy !== null} className={`mt-3 w-full ${BUTTON_PRIMARY}`}>
-              {busy === "create" ? "添加中…" : "添加"}
-            </button>
-          </form>
+          </details>
 
           <section
             aria-label="衣物列表"
@@ -534,21 +584,67 @@ export function WardrobeScreen() {
               </button>
             </div>
 
+            {items.length > 0 ? (
+              <div className="wm-filter-bar">
+                <input
+                  value={query}
+                  onChange={(event) => updateFilter(event.target.value, categoryFilter)}
+                  maxLength={60}
+                  placeholder="搜索名称、颜色或类别"
+                  aria-label="在已加载的衣物中搜索"
+                  className={FIELD}
+                />
+                <div className="wm-filter-chips" role="group" aria-label="按类别筛选">
+                  <button
+                    type="button"
+                    aria-pressed={categoryFilter === "all"}
+                    onClick={() => updateFilter(query, "all")}
+                  >
+                    全部
+                  </button>
+                  {categoriesInUse.map((entry) => (
+                    <button
+                      key={entry.value}
+                      type="button"
+                      aria-pressed={categoryFilter === entry.value}
+                      onClick={() =>
+                        updateFilter(query, categoryFilter === entry.value ? "all" : entry.value)
+                      }
+                    >
+                      {entry.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             {!loadedOnce ? (
               <p className="px-4 py-6 text-[12px] text-stone-400">加载中…</p>
             ) : items.length === 0 ? (
               <p className="px-4 py-6 text-[12px] leading-6 text-stone-500 dark:text-stone-400">
-                还没有衣物。用上面的表单添加第一件。
+                衣柜还是空的。用上面的「添加新衣物」放入第一件。
               </p>
+            ) : filtered.length === 0 ? (
+              <div className="px-4 py-6 text-[12px] leading-6 text-stone-500 dark:text-stone-400">
+                <p>没有符合筛选条件的衣物。</p>
+                <button
+                  type="button"
+                  onClick={() => updateFilter("", "all")}
+                  className="mt-2 underline underline-offset-2"
+                >
+                  清除筛选
+                </button>
+              </div>
             ) : (
               <ul className="divide-y divide-stone-100 dark:divide-stone-800">
-                {items.map((item) => (
+                {filtered.map((item) => (
                   <li key={item.id}>
                     <button
                       type="button"
                       onClick={() => {
                         setSelectedId(item.id);
                         setEditing(false);
+                        setConfirm(null);
                       }}
                       aria-current={item.id === selectedId ? "true" : undefined}
                       className={[
@@ -558,7 +654,8 @@ export function WardrobeScreen() {
                           : "hover:bg-stone-50 dark:hover:bg-stone-800/40",
                       ].join(" ")}
                     >
-                      <span className="min-w-0">
+                      <GarmentIcon category={item.category} />
+                      <span className="min-w-0 flex-1">
                         <span className="block truncate text-[13px]">{item.name}</span>
                         <span className="mt-0.5 block text-[11px] text-stone-400">
                           {categoryLabel(item.category)}
@@ -600,6 +697,8 @@ export function WardrobeScreen() {
               </p>
             ) : null}
           </section>
+
+          {items.length > 0 ? <WardrobeInsights items={items} total={total} /> : null}
         </div>
 
         {/* 右：详情 / 编辑 / 图片 */}
@@ -662,37 +761,103 @@ export function WardrobeScreen() {
                     <dd>{categoryLabel(selected.category)}</dd>
                     <dt className="text-stone-400">颜色</dt>
                     <dd>{selected.color ?? "—"}</dd>
+                    <dt className="text-stone-400">季节 / 厚薄</dt>
+                    <dd>
+                      {[
+                        selected.season ? seasonLabel(selected.season) : null,
+                        selected.thickness ? thicknessLabel(selected.thickness) : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "—"}
+                    </dd>
+                    <dt className="text-stone-400">材质</dt>
+                    <dd>{selected.material ?? "—"}</dd>
+                    <dt className="text-stone-400">场合</dt>
+                    <dd>{selected.occasion ? occasionLabel(selected.occasion) : "—"}</dd>
+                    <dt className="text-stone-400">品牌 / 尺码</dt>
+                    <dd>
+                      {[selected.brand, selected.size].filter(Boolean).join(" · ") || "—"}
+                    </dd>
                     <dt className="text-stone-400">加入时间</dt>
                     <dd>{isoDate(selected.created_at)}</dd>
                     <dt className="text-stone-400">图片</dt>
                     <dd>{selected.image_ref ? "已上传（仅本人可读）" : "未上传"}</dd>
                   </dl>
 
-                  <div className="mt-5 flex flex-wrap gap-2">
+                  <div className="mt-5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setEditing(true)}
+                      onClick={() => {
+                        setEditing(true);
+                        setConfirm(null);
+                      }}
                       disabled={busy !== null}
                       className={BUTTON_GHOST}
                     >
                       编辑
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteImage()}
-                      disabled={busy !== null || !selected.image_ref}
-                      className={BUTTON_GHOST}
-                    >
-                      {busy === "delete-image" ? "删除中…" : "删除图片"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteItem()}
-                      disabled={busy !== null}
-                      className="rounded-lg border border-red-200 px-3.5 py-2 text-[13px] text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10"
-                    >
-                      {busy === "delete-item" ? "删除中…" : "删除衣物"}
-                    </button>
+
+                    {confirm === "image" ? (
+                      <span className="wm-confirm">
+                        <span>删除这张图片？</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteImage()}
+                          disabled={busy !== null}
+                          className={BUTTON_DANGER}
+                        >
+                          {busy === "delete-image" ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirm(null)}
+                          disabled={busy !== null}
+                          className={BUTTON_GHOST}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirm("image")}
+                        disabled={busy !== null || !selected.image_ref}
+                        className={BUTTON_GHOST}
+                      >
+                        删除图片
+                      </button>
+                    )}
+
+                    {confirm === "item" ? (
+                      <span className="wm-confirm">
+                        <span>删除「{selected.name}」？不可恢复。</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteItem()}
+                          disabled={busy !== null}
+                          className={BUTTON_DANGER}
+                        >
+                          {busy === "delete-item" ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirm(null)}
+                          disabled={busy !== null}
+                          className={BUTTON_GHOST}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirm("item")}
+                        disabled={busy !== null}
+                        className={BUTTON_DANGER}
+                      >
+                        删除衣物
+                      </button>
+                    )}
                   </div>
 
                   <p className="mt-5 rounded-lg border border-dashed border-stone-200 px-3 py-2 text-[11px] leading-5 text-stone-400 dark:border-stone-700">
@@ -702,9 +867,17 @@ export function WardrobeScreen() {
               </div>
             )
           ) : (
-            <p className="py-10 text-center text-[13px] text-stone-500 dark:text-stone-400">
-              左侧还没有衣物，或尚未选择一件。
-            </p>
+            <div className="wm-empty">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M9 6a3 3 0 1 1 4 2.8V11l8 5.4a1.5 1.5 0 0 1-.8 2.7H3.8a1.5 1.5 0 0 1-.8-2.7L12 11" />
+              </svg>
+              <strong>{items.length === 0 ? "衣柜还是空的" : "还没有选中衣物"}</strong>
+              <p>
+                {items.length === 0
+                  ? "用左边的「添加新衣物」放入第一件：可以传照片识别，也可以直接填名称。"
+                  : "在左侧列表里点一件衣物，这里会显示它的图片与详情。"}
+              </p>
+            </div>
           )}
         </section>
       </div>

@@ -9,10 +9,12 @@
 - 删除记录只删记录，不影响衣柜里的衣物。
  */
 
+import { PageIntro } from "@/components/page-intro";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { ItemPicker } from "@/components/history/item-picker";
+import { OutfitInsights } from "@/components/history/outfit-insights";
 import {
   ApiError,
   NetworkError,
@@ -54,6 +56,8 @@ export function HistoryScreen() {
   const [failedId, setFailedId] = useState<number | null>(null);
   const [busy, setBusy] = useState<null | "create" | "delete" | "more">(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  /** 删除记录的两步确认；换一条记录就作废，避免"确认"删掉的是另一条。 */
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const today = useToday();
   const [wornOn, setWornOn] = useState("");
@@ -218,6 +222,7 @@ export function HistoryScreen() {
       setTotal((value) => Math.max(0, value - 1));
       setSelectedId(null);
       setDetailEntry(null);
+      setConfirmDelete(false);
       setNotice({ tone: "info", text: "记录已删除（衣柜里的衣物不受影响）" });
     } catch (error) {
       reportError(error, "outfit");
@@ -269,19 +274,22 @@ export function HistoryScreen() {
   const detail = detailEntry && detailEntry.id === selectedId ? detailEntry.data : null;
   // 选中了但还没有对应详情、也没失败过 —— 就是正在加载
   const detailLoading = selectedId !== null && detail === null && failedId !== selectedId;
+  // 失败必须是"这一条"失败：`selectedId` 为空时 `failedId` 也是空，两个 null 相等
+  // 会把"什么都没选"误判成"加载失败"。
+  const detailFailed = selectedId !== null && failedId === selectedId;
 
   return (
-    <div className="mx-auto w-full max-w-5xl px-5 pt-8 pb-16">
-      <header>
+    <div className="wm-page wm-page-history mx-auto w-full px-5 pb-16">
+      <PageIntro kind="history">
         <h1 className="text-2xl font-medium tracking-tight sm:text-3xl">穿搭历史</h1>
         <p className="mt-1.5 text-[13px] leading-6 text-stone-500 dark:text-stone-400">
           手动记录你实际穿过的搭配。这里不会生成推荐，也不会计算「接受率」之类的指标。
         </p>
-      </header>
+      </PageIntro>
 
       {notice ? (
         <p
-          role="status"
+          role={notice.tone === "error" ? "alert" : "status"}
           className={[
             "mt-4 rounded-lg px-3 py-2 text-[12px] leading-6",
             notice.tone === "error"
@@ -292,6 +300,19 @@ export function HistoryScreen() {
           {notice.text}
         </p>
       ) : null}
+
+      <div className="mt-6">
+        <OutfitInsights
+          outfits={outfits}
+          total={total}
+          today={today}
+          selectedId={selectedId}
+          onSelect={(id) => {
+            setSelectedId(id);
+            setConfirmDelete(false);
+          }}
+        />
+      </div>
 
       <div className="mt-6 grid gap-5 lg:grid-cols-2">
         {/* 左：新建记录 */}
@@ -398,7 +419,10 @@ export function HistoryScreen() {
                   <li key={entry.id}>
                     <button
                       type="button"
-                      onClick={() => setSelectedId(entry.id)}
+                      onClick={() => {
+                        setSelectedId(entry.id);
+                        setConfirmDelete(false);
+                      }}
                       aria-current={entry.id === selectedId ? "true" : undefined}
                       className={[
                         "w-full px-4 py-2.5 text-left transition-colors",
@@ -437,6 +461,8 @@ export function HistoryScreen() {
             ) : null}
           </section>
 
+          {/* 详情卡片只在有记录时出现：没有记录时它只会是一块"什么都没选"的空框 */}
+          {outfits.length > 0 ? (
           <section
             aria-label="穿搭详情"
             className="rounded-xl border border-stone-200 bg-white p-4 dark:border-stone-800 dark:bg-stone-900/60"
@@ -445,7 +471,7 @@ export function HistoryScreen() {
               <p className="py-6 text-center text-[12px] text-stone-400">加载详情…</p>
             ) : detail === null ? (
               <p className="py-6 text-center text-[12px] text-stone-500 dark:text-stone-400">
-                {failedId === selectedId ? "详情加载失败，请重试或换一条记录。" : "选择左侧一条记录查看详情。"}
+                {detailFailed ? "详情加载失败，请重试或换一条记录。" : "在上面的列表里点一条记录查看详情。"}
               </p>
             ) : (
               <div>
@@ -473,7 +499,7 @@ export function HistoryScreen() {
                         {item.color ? ` · ${item.color}` : null}
                         {item.item_available ? null : (
                           <span className="ml-1.5 rounded bg-stone-100 px-1.5 py-0.5 text-stone-500 dark:bg-stone-800 dark:text-stone-400">
-                            已从衣柜删除
+                            {detail.source === "inspiration" ? "灵感单品" : "已从衣柜删除"}
                           </span>
                         )}
                       </span>
@@ -485,18 +511,41 @@ export function HistoryScreen() {
                   <span className="text-[11px] text-stone-400">
                     记录于 {detail.created_at.slice(0, 10)}（与穿搭日期不同）
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete()}
-                    disabled={disabled}
-                    className="rounded-lg border border-red-200 px-3 py-1.5 text-[12px] text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10"
-                  >
-                    {busy === "delete" ? "删除中…" : "删除这条记录"}
-                  </button>
+                  {confirmDelete ? (
+                    <span className="wm-confirm">
+                      <span>删除这条记录？</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete()}
+                        disabled={disabled}
+                        className="rounded-lg border border-red-200 px-3 py-1.5 text-[12px] text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10"
+                      >
+                        {busy === "delete" ? "删除中…" : "确认删除"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        disabled={disabled}
+                        className="rounded-lg border border-stone-300 px-3 py-1.5 text-[12px] text-stone-700 transition-colors hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800"
+                      >
+                        取消
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      disabled={disabled}
+                      className="rounded-lg border border-red-200 px-3 py-1.5 text-[12px] text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10"
+                    >
+                      删除这条记录
+                    </button>
+                  )}
                 </div>
               </div>
             )}
           </section>
+          ) : null}
         </div>
       </div>
     </div>

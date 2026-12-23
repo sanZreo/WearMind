@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 
 import { SiteHeader } from "@/components/site-header";
+import { WeatherProvider } from "@/components/weather/weather-provider";
 import { AuthProvider } from "@/lib/auth";
 
 import "./globals.css";
@@ -11,7 +12,7 @@ export const metadata: Metadata = {
     template: "%s · WearMind",
   },
   description:
-    "用照片或文字建立数字衣柜，结合天气、场景与个人偏好，生成可以直接穿出门的穿搭建议。",
+    "用照片或文字建立数字衣柜，结合场合与个人偏好，发现已有衣物的搭配可能。",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -25,8 +26,15 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="flex min-h-full flex-col bg-stone-50 font-sans text-stone-900 selection:bg-amber-200/60 dark:bg-stone-950 dark:text-stone-100 dark:selection:bg-amber-500/30">
         {/* 登录态放在根部：页头与各页面共用同一份 `/auth/me` 结果，不各查一次 */}
         <AuthProvider>
-          <SiteHeader />
-          <main className="flex flex-1 flex-col">{children}</main>
+          <WeatherProvider>
+            {/* 键盘用户的第一站：页头有 4–5 个导航链接，跳过它们才到正文 */}
+            <a href="#main" className="wm-skip-link">
+              跳到主要内容
+            </a>
+            <SiteHeader />
+            <main id="main" className="flex flex-1 flex-col">
+              {children}
+            </main>
           <footer className="border-t border-stone-200/80 dark:border-stone-800">
             <div className="mx-auto flex max-w-5xl flex-col gap-1.5 px-5 py-6 text-[12px] text-stone-500 sm:flex-row sm:items-center sm:justify-between dark:text-stone-500">
               <span>WearMind · 数字衣柜与每日穿搭建议</span>
@@ -46,6 +54,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               ) : null}
             </div>
           </footer>
+          </WeatherProvider>
         </AuthProvider>
       </body>
     </html>
