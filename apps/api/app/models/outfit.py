@@ -67,6 +67,7 @@ class Outfit(Base, TimestampMixin):
         CheckConstraint(f"occasion IN ({_OCCASIONS_IN})", name="occasion_valid"),
         CheckConstraint("length(btrim(occasion)) > 0", name="occasion_not_blank"),
         CheckConstraint("length(note) <= 200", name="note_length"),
+        CheckConstraint("source IN ('wardrobe', 'inspiration')", name="source_valid"),
         # 列表按"穿搭日期倒序、同日按创建顺序"翻页，索引顺序与之匹配
         Index("ix_outfits_user_id_worn_on", "user_id", "worn_on"),
     )
@@ -84,6 +85,7 @@ class Outfit(Base, TimestampMixin):
     #: 补记上周三的穿搭时，`worn_on` 是上周三，`created_at` 是今天。
     worn_on: Mapped[date] = mapped_column(Date, nullable=False)
     occasion: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, server_default="wardrobe")
     note: Mapped[str | None] = mapped_column(String(MAX_NOTE_LENGTH), nullable=True)
 
     items: Mapped[list[OutfitItem]] = relationship(

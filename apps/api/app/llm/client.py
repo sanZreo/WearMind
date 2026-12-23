@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -73,6 +74,17 @@ _MIN_TOTAL_S = 0.1
 #: 进程内预算的 key。只有一个维度（全进程），所以是常量而不是拼出来的。
 _BUDGET_KEY = "llm:global"
 
+#: **整条**回复是一个围栏代码块时，取出里面的内容。
+#:
+#: 提示词已经写了"不要输出代码块"，但 OpenAI 兼容端点上的模型经常仍然包一层
+#: ```json … ```。这让首轮真实接入的失败看起来像"模型不支持结构化输出"，而实际上
+#: 只是外壳问题 —— 一次降级到规则结果，排查成本却不低。
+#:
+#: 只认"整条就是围栏"这一种形状：前后还有解释性文字的不动。理由是确定性 ——
+#: "从一段散文里猜哪段是 JSON"会引入新的歧义，而歧义最终会变成把模型的话
+#: 当成数据。
+_FENCED_JSON = re.compile(r"^\s*```(?:json|JSON)?\s*(?P<body>.*?)\s*```\s*$", re.DOTALL)
+
 
 def build_provider(settings: Settings) -> LlmProvider:
     """按配置装配适配器。**任何"缺配置"都返回 UnconfiguredProvider，不抛异常。**
@@ -98,6 +110,9 @@ def build_provider(settings: Settings) -> LlmProvider:
                 max_response_bytes=settings.llm_max_response_bytes,
                 # 视觉是**显式声明**的：配置里写 true 才声明，绝不按模型名推断
                 vision=settings.online_model_vision,
+                # 界面上要能分清"这次是服务端公共额度"，而不是只看到一个适配器名
+                provider_label="服务端公共模型",
+                billing="public",
             )
         except ValueError as exc:
             # 配置本身不合法（协议不是 http/https、URL 带凭据等）。
@@ -210,11 +225,16 @@ class LlmClient:
         return self._parse_structured(result, schema)
 
     @staticmethod
+    def _strip_whole_fence(text: str) -> str:
+        match = _FENCED_JSON.match(text)
+        return match.group("body") if match else text
+
+    @staticmethod
     def _parse_structured[TModel: BaseModel](
         result: TextResult, schema: type[TModel]
     ) -> StructuredResult[TModel]:
         try:
-            parsed = json.loads(result.text)
+            parsed = json.loads(LlmClient._strip_whole_fence(result.text))
         except (ValueError, UnicodeDecodeError) as exc:
             raise LlmInvalidOutput("model output is not valid JSON") from exc
 
@@ -372,6 +392,10 @@ class LlmClient:
                         model=response.model,
                         capabilities=info.capabilities,
                         fake=info.fake,
+                        # 来源标签与费用归属必须跟着结果一起交出去，
+                        # 否则业务层只能说"openai_compat 回的"，说不清是谁的额度。
+                        label=info.label,
+                        billing=info.billing,
                     ),
                     latency_ms=latency_ms,
                     attempts=attempt,

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 from app.core.redact import (
@@ -224,3 +225,18 @@ def test_setup_logging_installs_the_filter_on_the_handler(client):
     assert any(
         isinstance(filter_, RedactionFilter) for handler in handlers for filter_ in handler.filters
     )
+
+
+def test_assignment_rule_does_not_break_escaped_quotes():
+    """JSON 日志里的 `\\"`：脱敏**不能**把反斜杠一起吃掉。
+
+    这是容器里跑出来的真问题：键值规则的值字符类曾把 `\\` 当作普通字符，
+    于是 `password=xxx\\"` 匹配到 `xxx\\`，替换后剩下裸 `"`，整条 JSON 记录
+    从可解析变成 `Expecting ',' delimiter`。脱敏与"日志可被采集"必须同时成立。
+    """
+    line = json.dumps({"exc_text": 'RuntimeError: password=synthetic-secret"'})
+
+    out = redact_text(line)
+
+    assert json.loads(out)["exc_text"].endswith('<redacted>"')
+    assert "synthetic-secret" not in out

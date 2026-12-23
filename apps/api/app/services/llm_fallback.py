@@ -27,12 +27,21 @@ class ModelUsage:
 
     `fake=True` 是一条**必须一路带到界面**的信息：它决定这份结果能不能被叫作
     "识别结果"或"模型排序"。
+
+    `label` / `billing` 回答"这是谁在替我做这次调用、花的是谁的钱"：
+    个人配置 = 用户自己的 Key（费用由该 Key 所属账号承担），公共模型 = 服务端额度。
+    `prompt_tokens` / `completion_tokens` 只在供应商真的返回 usage 时有值 ——
+    拿不到就写 null，不估算、不编数字。
     """
 
     provider: str
     model: str
     fake: bool
     latency_ms: int | None
+    label: str | None = None
+    billing: str = "none"
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class FallbackReason(StrEnum):
@@ -59,6 +68,9 @@ _BY_CATEGORY: dict[LlmErrorCategory, FallbackReason] = {
     LlmErrorCategory.unavailable: FallbackReason.unavailable,
     LlmErrorCategory.auth_failed: FallbackReason.auth_failed,
     LlmErrorCategory.invalid_output: FallbackReason.invalid_output,
+    # 截断/空内容都是"模型答了但不可用"，对推荐流程与 invalid_output 同义
+    LlmErrorCategory.truncated: FallbackReason.invalid_output,
+    LlmErrorCategory.empty_output: FallbackReason.invalid_output,
     LlmErrorCategory.budget_exceeded: FallbackReason.budget_exceeded,
 }
 

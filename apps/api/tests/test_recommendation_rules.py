@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import pytest
 from app.models.enums import OutfitOccasion
+from app.services.outfit_weather import OutfitWeather
 from app.services.recommendation_rules import (
     MAX_CANDIDATES,
     PlanStatus,
@@ -78,6 +79,28 @@ def test_dress_alone_is_enough_for_a_look():
     assert plan.status is PlanStatus.ok
     assert len(plan.candidates) == 1
     assert [i.category for i in plan.candidates[0].items] == ["dress"]
+
+
+@pytest.mark.parametrize(
+    ("degrees", "code", "top", "shoes", "layer"),
+    [(5, 63, "羊毛衫", "雨靴", True), (32, 0, "短袖", "布鞋", False)],
+)
+def test_weather_selects_named_garments_and_layers(degrees, code, top, shoes, layer):
+    wardrobe = [
+        WardrobeItem(1, "短袖", "top", None, False),
+        WardrobeItem(2, "羊毛衫", "top", None, False),
+        WardrobeItem(3, "长裤", "bottom", None, False),
+        WardrobeItem(4, "布鞋", "shoes", None, False),
+        WardrobeItem(5, "雨靴", "shoes", None, False),
+        WardrobeItem(6, "外套", "outerwear", None, False),
+    ]
+    weather = OutfitWeather(temperature=degrees, code=code, observed_at=0, utc_offset_minutes=0)
+    plan = plan_outfits(
+        items=wardrobe, style_tags=[], avoid_tags=[], occasion=OutfitOccasion.casual, weather=weather
+    )
+    names = {i.name for i in plan.candidates[0].items}
+    assert {top, shoes} <= names
+    assert ("外套" in names) is layer
 
 
 # ---------------------------------------------------------------------------

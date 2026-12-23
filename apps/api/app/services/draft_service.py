@@ -54,6 +54,19 @@ _UNAVAILABLE_VISION: Final = (
     "暂不可识别：当前没有可用的视觉模型。你仍然可以看图手动填写名称、类别与颜色。"
 )
 _UNAVAILABLE_PRIVACY: Final = "隐私设置为仅本地，不会把图片发送给在线模型。请手动填写。"
+#: "还没选视觉模型"是最常见的一种，必须给出**下一步动作**，而不是只说不可用。
+_UNAVAILABLE_NOT_SELECTED: Final = (
+    "暂不可识别：还没有选择视觉模型。到「设置 → 个人模型」选一条支持图片的配置后再试；"
+    "你也可以先手动填写。"
+)
+_UNAVAILABLE_CONFIG_DISABLED: Final = (
+    "暂不可识别：所选的个人模型配置已停用。到「设置 → 个人模型」重新启用或换一条配置；"
+    "你也可以先手动填写。"
+)
+_UNAVAILABLE_CONFIG_BROKEN: Final = (
+    "暂不可识别：所选的个人模型当前不可用（端点或模型可能被停用、或服务端缺少密钥主密钥）。"
+    "请到「设置 → 个人模型」检查；你也可以先手动填写。"
+)
 
 #: 失败原因 → 用户能看懂的一句话。刻意都说"可以手动填写"：识别失败不等于录入失败。
 _REASON_MESSAGES: Final[dict[FallbackReason, str]] = {
@@ -77,15 +90,39 @@ class DraftAssetNotFound(Exception):
 
 
 @dataclass(frozen=True)
+class VisionSelection:
+    """当前用户"视觉那一栏"选了什么。**只用于把不可用的原因说清楚**。
+
+    它不参与"能不能调"的判断 —— 那件事由真正解析出来的客户端决定。这里只回答
+    一个界面问题："没有视觉模型"到底是"你还没选"、"你选的那个停用了"，
+    还是"服务端压根没配"。这三种情况的下一步动作完全不同。
+    """
+
+    source: str = "none"
+    label: str | None = None
+    model: str | None = None
+    enabled: bool = False
+    vision_verified: bool | None = None
+
+
+@dataclass(frozen=True)
 class VisionCapability:
     """前端据此决定"识别"按钮是可用、还是显示一句为什么不可用。"""
 
     available: bool
     provider: str | None
+    #: 面向用户的供应商名（个人配置 → 展示名；公共 →「服务端公共模型」）
+    provider_label: str | None
     model: str | None
     #: 适配器是否为 Fake —— 界面必须标注"测试数据"
     fake: bool
     reason: str | None
+    #: 机器可读的原因码，前端据此决定是否给"去设置选择模型"的链接
+    reason_code: str | None = None
+    #: `True` 只在视觉探针真的成功过；`None` = 无从判断（不是"已验证"）
+    vision_verified: bool | None = None
+    #: `personal` / `public` / `none` —— 界面据此写明费用归属
+    billing: str = "none"
 
 
 @dataclass(frozen=True)
@@ -98,7 +135,7 @@ class DraftRecognition:
 
 
 class DraftService:
-    __slots__ = ("_drafts", "_llm", "_settings", "_storage")
+    __slots__ = ("_drafts", "_llm", "_settings", "_storage", "_vision")
 
     def __init__(
         self,
@@ -107,47 +144,67 @@ class DraftService:
         storage,
         llm: LlmClient,
         settings: Settings,
+        vision: VisionSelection | None = None,
     ) -> None:
         self._drafts = drafts
         self._storage = storage
         self._llm = llm
         self._settings = settings
+        self._vision = vision
 
     # ------------------------------------------------------------------
     def capability(self) -> VisionCapability:
         """当前能不能识别。**只看声明与配置，不看模型名。**"""
         info = self._llm.info
-        if self._settings.privacy_mode is PrivacyMode.local_only:
+        label = info.label or (self._vision.label if self._vision else None)
+        verified = self._vision.vision_verified if self._vision else None
+        billing = info.billing
+
+        def out(
+            *,
+            available: bool,
+            reason: str | None,
+            reason_code: str | None,
+        ) -> VisionCapability:
             return VisionCapability(
-                available=False,
+                available=available,
                 provider=info.provider,
+                provider_label=label,
                 model=info.model,
                 fake=info.fake,
+                reason=reason,
+                reason_code=reason_code,
+                vision_verified=verified,
+                billing=billing,
+            )
+
+        if self._settings.privacy_mode is PrivacyMode.local_only:
+            return out(
+                available=False,
                 reason=_UNAVAILABLE_PRIVACY,
+                reason_code="privacy_local_only",
             )
         if info.unavailable_reason is not None or not info.capabilities:
-            return VisionCapability(
-                available=False,
-                provider=info.provider,
-                model=info.model,
-                fake=info.fake,
-                reason=_UNAVAILABLE_VISION,
-            )
+            reason, code = self._why_unavailable()
+            return out(available=False, reason=reason, reason_code=code)
         if not info.supports(Capability.vision):
-            return VisionCapability(
+            return out(
                 available=False,
-                provider=info.provider,
-                model=info.model,
-                fake=info.fake,
                 reason=_REASON_MESSAGES[FallbackReason.unsupported_capability],
+                reason_code="unsupported_capability",
             )
-        return VisionCapability(
-            available=True,
-            provider=info.provider,
-            model=info.model,
-            fake=info.fake,
-            reason=None,
-        )
+        return out(available=True, reason=None, reason_code=None)
+
+    def _why_unavailable(self) -> tuple[str, str]:
+        """把"没有可用的视觉模型"拆成三种下一步动作不同的情况。"""
+        selection = self._vision
+        if selection is None or selection.source == "none":
+            return _UNAVAILABLE_NOT_SELECTED, "vision_not_selected"
+        if selection.source == "personal" and not selection.enabled:
+            return _UNAVAILABLE_CONFIG_DISABLED, "vision_config_disabled"
+        if selection.source == "personal":
+            return _UNAVAILABLE_CONFIG_BROKEN, "vision_config_unavailable"
+        return _UNAVAILABLE_VISION, "vision_not_configured"
 
     # ------------------------------------------------------------------
     def store_asset(self, normalized) -> DraftImage:
@@ -187,13 +244,15 @@ class DraftService:
     def recognize(self, asset_id: int) -> DraftRecognition:
         capability = self.capability()
         if not capability.available:
-            reason = (
-                FallbackReason.privacy_local_only
-                if self._settings.privacy_mode is PrivacyMode.local_only
-                else FallbackReason.unsupported_capability
-            )
-            if self._llm.info.unavailable_reason is not None or not self._llm.info.capabilities:
-                reason = FallbackReason.not_configured
+            # 原因码 → 与推荐接口同一套枚举；界面拿到的 message 仍是人话。
+            reason = {
+                "privacy_local_only": FallbackReason.privacy_local_only,
+                "unsupported_capability": FallbackReason.unsupported_capability,
+                "vision_not_selected": FallbackReason.not_configured,
+                "vision_not_configured": FallbackReason.not_configured,
+                "vision_config_disabled": FallbackReason.not_configured,
+                "vision_config_unavailable": FallbackReason.not_configured,
+            }.get(capability.reason_code or "", FallbackReason.not_configured)
             return DraftRecognition(
                 status=STATUS_UNAVAILABLE,
                 draft=None,
@@ -269,6 +328,14 @@ class DraftService:
                 model=structured.info.model,
                 fake=structured.info.fake,
                 latency_ms=structured.latency_ms,
+                label=structured.info.label,
+                billing=structured.info.billing,
+                prompt_tokens=(
+                    structured.usage.prompt_tokens if structured.usage is not None else None
+                ),
+                completion_tokens=(
+                    structured.usage.completion_tokens if structured.usage is not None else None
+                ),
             ),
             message=_REASON_MESSAGES[FallbackReason.fake_provider] if structured.info.fake else None,
         )

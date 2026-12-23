@@ -15,7 +15,7 @@
 ## 明确的边界
 
 - **不推断**性别、体型、年龄、肤色。这些属性用户没有提供，我们就不假装知道。
-- **不编造天气**。天气没接入，`weather.available` 恒为 `false`。
+- 有当日天气时调整衣物与外套；缺少天气时沿用原有规则。
 - 场合只影响**结构**（例如正式/约会/聚会时，连衣裙会被优先考虑），
   不影响"什么风格适合你"——那需要审美判断，本阶段没有数据支撑。
 - 偏好标签是自由文本，只能做**名称/颜色的子串匹配**。命中就写"命中你的偏好"，
@@ -36,6 +36,7 @@ from enum import StrEnum
 from typing import Final
 
 from app.models.enums import ItemCategory, OutfitOccasion
+from app.services.outfit_weather import OutfitWeather
 
 #: 参与计算的衣物上限（按"最近添加"取前 N 件）。
 MAX_ITEMS_CONSIDERED: Final = 60
@@ -152,7 +153,8 @@ def _text_of(item: WardrobeItem) -> str:
 
 
 def _rank(
-    pool: Sequence[WardrobeItem], style: Sequence[str], avoid: Sequence[str]
+    pool: Sequence[WardrobeItem], style: Sequence[str], avoid: Sequence[str],
+    weather: OutfitWeather | None,
 ) -> list[tuple[WardrobeItem, float, tuple[str, ...], tuple[str, ...]]]:
     """按偏好给同类别衣物排序。
 
@@ -166,6 +168,8 @@ def _rank(
         matched = tuple(tag for tag in style if tag and tag.lower() in text)
         clashes = tuple(tag for tag in avoid if tag and tag.lower() in text)
         score = len(matched) * _STYLE_HIT + len(clashes) * _AVOID_HIT
+        if weather is not None:
+            score += weather.garment_score(item.name)
         scored.append((item, score, matched, clashes))
 
     clean = [row for row in scored if not row[3]]
@@ -181,6 +185,7 @@ def _decorate(
     shoes: Sequence[WardrobeItem],
     outerwear: Sequence[WardrobeItem],
     accessory: Sequence[WardrobeItem],
+    layer: bool | None,
 ) -> tuple[WardrobeItem, ...]:
     """给"上装+下装"补上鞋/外套/配饰。
 
@@ -190,7 +195,7 @@ def _decorate(
     picks = list(base)
     if shoes:
         picks.append(shoes[index % len(shoes)])
-    if outerwear and index % 2 == 0:
+    if outerwear and (layer is True or (layer is None and index % 2 == 0)):
         picks.append(outerwear[(index // 2) % len(outerwear)])
     if accessory and index % 3 == 0:
         picks.append(accessory[(index // 3) % len(accessory)])
@@ -199,6 +204,7 @@ def _decorate(
 
 def _build_skeletons(
     ranked: dict[str, list[tuple[WardrobeItem, float, tuple[str, ...], tuple[str, ...]]]],
+    layer: bool | None,
 ) -> list[tuple[WardrobeItem, ...]]:
     def take(category: str, limit: int) -> list[WardrobeItem]:
         return [row[0] for row in ranked.get(category, [])][:limit]
@@ -223,6 +229,7 @@ def _build_skeletons(
                     shoes=shoes,
                     outerwear=outerwear,
                     accessory=accessory,
+                    layer=layer,
                 )
             )
             index += 1
@@ -232,7 +239,7 @@ def _build_skeletons(
         if len(skeletons) >= MAX_SKELETONS:
             return skeletons
         skeletons.append(
-            _decorate((dress,), index, shoes=shoes, outerwear=outerwear, accessory=accessory)
+            _decorate((dress,), index, shoes=shoes, outerwear=outerwear, accessory=accessory, layer=layer)
         )
         index += 1
 
@@ -309,6 +316,7 @@ def plan_outfits(
     max_items: int = MAX_ITEMS_CONSIDERED,
     disliked_signatures: Sequence[str] = (),
     liked_signatures: Sequence[str] = (),
+    weather: OutfitWeather | None = None,
 ) -> Plan:
     """生成候选。纯函数：不读库、不看时钟、不联网。"""
     if not items:
@@ -323,7 +331,7 @@ def plan_outfits(
     for item in items[:max_items]:
         groups.setdefault(item.category, []).append(item)
 
-    ranked = {category: _rank(pool, style_tags, avoid_tags) for category, pool in groups.items()}
+    ranked = {category: _rank(pool, style_tags, avoid_tags, weather) for category, pool in groups.items()}
     scores = {row[0].item_id: row[1] for rows in ranked.values() for row in rows}
     matches = {row[0].item_id: (row[2], row[3]) for rows in ranked.values() for row in rows}
 
@@ -342,7 +350,7 @@ def plan_outfits(
             message=f"还凑不出一套：缺少{labels}。至少需要一件上装和一件下装，或一条连衣裙。",
         )
 
-    skeletons = _build_skeletons(ranked)
+    skeletons = _build_skeletons(ranked, weather.layer if weather else None)
     if not skeletons:
         return Plan(
             status=PlanStatus.insufficient_items,

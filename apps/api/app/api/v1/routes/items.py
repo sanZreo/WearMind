@@ -69,6 +69,12 @@ def create_item(payload: ItemCreate, repo: ItemRepositoryDep) -> ItemRead:
         category=payload.category.value,
         color=payload.color,
         image_ref=payload.image_ref,
+        season=payload.season.value if payload.season is not None else None,
+        thickness=payload.thickness.value if payload.thickness is not None else None,
+        material=payload.material,
+        occasion=payload.occasion.value if payload.occasion is not None else None,
+        brand=payload.brand,
+        size=payload.size,
     )
     return ItemRead.model_validate(item)
 
@@ -122,6 +128,12 @@ def update_item(payload: ItemUpdate, item_id: ItemIdPath, repo: ItemRepositoryDe
     category = data.get("category")
     if category is not None:
         data["category"] = category.value
+
+    # 新属性的枚举值转成数据库里的字符串；显式 null 保留（= 清空该属性）。
+    for key in ("season", "thickness", "occasion"):
+        value = data.get(key)
+        if value is not None:
+            data[key] = value.value
 
     item = repo.update_item(item_id, **data)
     if item is None:

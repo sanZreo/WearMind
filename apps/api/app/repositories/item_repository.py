@@ -140,6 +140,12 @@ class ItemRepository:
         category: str,
         color: str | None = None,
         image_ref: str | None = None,
+        season: str | None = None,
+        thickness: str | None = None,
+        material: str | None = None,
+        occasion: str | None = None,
+        brand: str | None = None,
+        size: str | None = None,
     ) -> Item:
         """创建衣物。归属固定取 `ctx.user_id`，**没有** user_id 入参。"""
         item = Item(
@@ -148,6 +154,12 @@ class ItemRepository:
             category=category,
             color=color,
             image_ref=image_ref,
+            season=season,
+            thickness=thickness,
+            material=material,
+            occasion=occasion,
+            brand=brand,
+            size=size,
         )
         try:
             self._session.add(item)
@@ -165,6 +177,12 @@ class ItemRepository:
         category: Any = _UNSET,
         color: Any = _UNSET,
         image_ref: Any = _UNSET,
+        season: Any = _UNSET,
+        thickness: Any = _UNSET,
+        material: Any = _UNSET,
+        occasion: Any = _UNSET,
+        brand: Any = _UNSET,
+        size: Any = _UNSET,
     ) -> Item | None:
         """更新当前用户指定衣物。不存在或不属于当前用户都返回 None。
 
@@ -180,6 +198,18 @@ class ItemRepository:
             values["color"] = color
         if image_ref is not _UNSET:
             values["image_ref"] = image_ref
+        if season is not _UNSET:
+            values["season"] = season
+        if thickness is not _UNSET:
+            values["thickness"] = thickness
+        if material is not _UNSET:
+            values["material"] = material
+        if occasion is not _UNSET:
+            values["occasion"] = occasion
+        if brand is not _UNSET:
+            values["brand"] = brand
+        if size is not _UNSET:
+            values["size"] = size
 
         if not values:
             # 空 patch：不写库，直接回读当前状态

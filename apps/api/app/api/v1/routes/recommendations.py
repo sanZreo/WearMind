@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from fastapi import status as http_status
 
 from app.api.deps import (
+    PreferenceRepositoryDep,
     RateLimiterDep,
     RecommendationServiceDep,
+    SessionDep,
     UserContextDep,
     WorkflowRunnerDep,
     require_csrf,
@@ -48,13 +50,17 @@ from app.api.v1.schemas.recommendation import (
     WardrobeUsageOut,
     WeatherOut,
 )
-from app.core.config import get_settings
+from app.core.config import PrivacyMode, get_settings
 from app.core.errors import (
+    AppError,
+    ModelKeysUnavailable,
     WorkflowCancelled,
     WorkflowFailed,
     WorkflowInputInvalid,
     WorkflowTimeout,
 )
+from app.core.model_key_crypto import ModelKeyDecryptError
+from app.services import model_routing, open_outfit_service
 from app.services.rate_limit import KeyKind, enforce, rate_limit_key
 from app.services.recommendation_service import (
     WEATHER_NOTE,
@@ -78,6 +84,34 @@ router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 
 
 @router.post(
+    "/free",
+    response_model=open_outfit_service.OpenOutfitResult,
+    summary="使用个人模型自由搭配",
+    dependencies=[Depends(require_origin), Depends(require_csrf)],
+)
+def create_open_outfit(
+    payload: open_outfit_service.OpenOutfitInput,
+    response: Response,
+    ctx: UserContextDep,
+    session: SessionDep,
+    preferences: PreferenceRepositoryDep,
+    limiter: RateLimiterDep,
+) -> open_outfit_service.OpenOutfitResult:
+    response.headers["Cache-Control"] = "no-store"
+    settings = get_settings()
+    if settings.privacy_mode is PrivacyMode.local_only:
+        raise AppError("当前隐私模式禁止在线模型", code="local_only", status_code=403)
+    enforce(limiter.allow(rate_limit_key(KeyKind.recommend_user, user_id=ctx.user_id)))
+    try:
+        client = model_routing.personal_client(session, ctx, payload.config_id, settings)
+    except ModelKeyDecryptError:
+        raise ModelKeysUnavailable() from None
+    return open_outfit_service.suggest(
+        payload, client, preferences, settings.recommendation_enhance_timeout_s
+    )
+
+
+@router.post(
     "",
     response_model=RecommendationOut,
     status_code=http_status.HTTP_200_OK,
@@ -92,7 +126,7 @@ router = APIRouter(prefix="/recommendations", tags=["recommendations"])
         "- 响应带 `execution`：执行 ID、终态、每步状态与耗时（只有名字/状态/毫秒，"
         "不含提示词或工具参数）；\n"
         "- 生成推荐**不写库**；要保存成穿搭记录，请随后调用 `POST /outfits`。\n"
-        "- 本阶段未接入天气，`weather.available` 恒为 `false`。"
+        "- 当日可提供约略天气数值用于规则搭配。响应说明是否实际采用。"
     ),
     responses={
         409: {"description": "本次生成已被同一用户更新的一次请求取代"},
@@ -143,6 +177,7 @@ def _as_input(payload: RecommendationRequest) -> RecommendationInput:
         note=payload.note,
         variant=payload.variant,
         use_model=payload.use_model,
+        weather=payload.weather,
     )
 
 
@@ -173,9 +208,13 @@ def _to_response(
         model=(
             ModelUsageOut(
                 provider=result.model.provider,
+                provider_label=result.model.label,
                 model=result.model.model,
                 fake=result.model.fake,
                 latency_ms=result.model.latency_ms,
+                billing=result.model.billing,
+                prompt_tokens=result.model.prompt_tokens,
+                completion_tokens=result.model.completion_tokens,
             )
             if result.model is not None
             else None
@@ -191,7 +230,12 @@ def _to_response(
                 else None
             ),
         ),
-        weather=WeatherOut(available=False, note=WEATHER_NOTE),
+        weather=WeatherOut(
+            available=result.weather is not None,
+            note=result.weather.summary(
+                any(i.category == "outerwear" for c in result.candidates for i in c.candidate.items)
+            ) if result.weather else WEATHER_NOTE,
+        ),
         recommendation_id=outcome.recommendation_id,
         execution=ExecutionOut(
             id=run.execution_id,

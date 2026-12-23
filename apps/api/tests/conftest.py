@@ -85,6 +85,17 @@ def _read_database_url_from_env_file() -> str:
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
+    """测试库连接串。
+
+    优先级：`TEST_DATABASE_URL` 环境变量 → `apps/api/.env` 的 `DATABASE_URL`。
+
+    为什么允许环境变量覆盖：跑一个**隔离** schema（例如 `?options=-csearch_path=wm_p16`）
+    时不必改 `.env`（那是一个含口令的文件，改它就有"忘记改回来"的风险）。
+    不设这个变量时行为与之前完全一致。
+    """
+    override = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if override:
+        return override
     url = _read_database_url_from_env_file()
     if not url:
         pytest.skip("未检测到 apps/api/.env 中的 DATABASE_URL，跳过数据库集成测试")
@@ -108,6 +119,13 @@ REQUIRED_TABLES = {
     "recommendation_feedback",
     "cleanup_tombstones",
     "worker_runs",
+    # Phase 16
+    "system_settings",
+    "admin_audit_log",
+    # Phase 21
+    "shopping_preferences",
+    # Phase 24
+    "shopping_favorites",
 }
 
 

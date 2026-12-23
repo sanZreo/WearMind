@@ -51,7 +51,7 @@ HASH_LEN: Final = 32
 SALT_LEN: Final = 16
 
 # --- 密码策略（§8 / §18 D4）------------------------------------------------
-MIN_PASSWORD_LENGTH: Final = 12
+MIN_PASSWORD_LENGTH: Final = 8
 MAX_PASSWORD_LENGTH: Final = 128  # 按 Unicode 码点计；上限用于防 DoS（Argon2 对超长输入也要吃 CPU）
 
 # 只挡最离谱的几个，不引入几 MB 的字典（§8）。比较时统一小写。

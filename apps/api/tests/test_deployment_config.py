@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from app.api.deps import client_ip
 from app.core.config import Settings
@@ -205,3 +207,33 @@ def test_development_docs_stay_available(monkeypatch):
     monkeypatch.setattr("app.main.get_settings", lambda: Settings(_env_file=None))
     app = create_app()
     assert app.docs_url == "/docs"
+
+
+# ---------------------------------------------------------------------------
+# 4. 私有目录权限（Phase 19 启用前修正）
+#
+# 这一组不启动容器：它守的是"镜像里必须预创建 /data/exports"这个前提。
+# 少了那一行，部署仍然成功、健康检查仍然 200 —— 只有导出与文件清理会在
+# 运行时 EACCES。用静态断言把它挡在 CI 里，比等运维发现 500 早得多。
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_image_precreates_private_data_directories():
+    dockerfile = (REPO_ROOT / "deploy" / "api.Dockerfile").read_text(encoding="utf-8")
+    assert "mkdir -p /data/uploads /data/exports" in dockerfile, "缺少 /data/exports 的预创建"
+    assert "chown -R app:app /data" in dockerfile, "目录属主必须与运行用户一致"
+    assert "chmod 0700 /data/uploads /data/exports" in dockerfile, "目录权限应为 0700"
+    # 注释里会提到"不使用 777"，所以只看真正的指令行
+    instructions = "\n".join(
+        line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "777" not in instructions, "不允许用 777 解决权限"
+
+
+def test_containers_keep_read_only_root_and_private_volumes():
+    compose = (REPO_ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8")
+    # api 与 worker 都必须只读根 + 挂 exports 卷
+    assert compose.count("read_only: true") >= 2
+    assert compose.count("exports:/data/exports") >= 2

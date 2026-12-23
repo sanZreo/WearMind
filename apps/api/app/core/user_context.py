@@ -44,12 +44,16 @@ class UserContext:
         session_id: `sessions.id`；只有 `authenticated` 来源才有值。开发身份不是
             会话，因此为 `None`。用于"当前会话"标记与续期接线 —— 它**不是**授权
             依据（授权只看 `user_id`）。
+        role: 角色（Phase 16）。**每次请求**从 `users.role` 读出来，不在会话里缓存 ——
+            撤权因此立即生效，而不是等那个人的会话过期。默认 `user`：任何"没写角色"
+            的构造点（测试、脚本）都只能是普通用户，不可能默认获得管理权限。
     """
 
     user_id: int
     public_id: uuid.UUID
     origin: UserOrigin = UserOrigin.development_identity
     session_id: int | None = None
+    role: str = "user"
 
     def __post_init__(self) -> None:
         # 防御性校验：user_id 必须是正整数，否则说明上游解析出了问题。
@@ -73,10 +77,19 @@ class UserContext:
             raise ValueError("authenticated 来源必须带 session_id")
         if self.origin is UserOrigin.development_identity and self.session_id is not None:
             raise ValueError("development_identity 来源不应带 session_id")
+        # 角色值直接进授权判定（`deps.require_admin`），所以非法值必须在这里炸掉，
+        # 而不是让一个 "Admin" / " admin" 之类的拼写静默变成"不是管理员"。
+        if self.role not in {"user", "admin"}:
+            raise ValueError(f"UserContext.role 必须是 user 或 admin，收到 {self.role!r}")
 
     @property
     def is_development_identity(self) -> bool:
         return self.origin is UserOrigin.development_identity
 
+    @property
+    def is_admin(self) -> bool:
+        """是否管理员。**只读** `role`，不做任何"或"判断。"""
+        return self.role == "admin"
+
     def __repr__(self) -> str:  # pragma: no cover - 调试辅助
-        return f"<UserContext user_id={self.user_id} origin={self.origin.value}>"
+        return f"<UserContext user_id={self.user_id} origin={self.origin.value} role={self.role}>"

@@ -33,6 +33,7 @@ from datetime import datetime
 from app.core.config import Settings
 from app.db.retention import utcnow
 from app.models.enums import WorkerRunStatus, WorkerTaskName
+from app.services.export_storage import ExportStorage
 from app.services.image_storage import LocalImageStorage
 
 from wearmind_worker.cleanup import (
@@ -40,7 +41,10 @@ from wearmind_worker.cleanup import (
     LockGuard,
     SessionFactory,
     TaskOutcome,
+    run_account_deletions,
     run_draft_images,
+    run_exports,
+    run_maintenance,
     run_receipts,
     run_worker_runs,
 )
@@ -49,8 +53,14 @@ from wearmind_worker.runs import record_run
 logger = logging.getLogger("wearmind.worker")
 
 DEFAULT_TASKS: tuple[str, ...] = (
+    # 先处理删号：它会为正式衣物图片/草稿/导出写墓碑，后面的任务能在同一轮删文件
+    WorkerTaskName.account_deletions.value,
+    WorkerTaskName.exports.value,
     WorkerTaskName.draft_images.value,
     WorkerTaskName.receipts.value,
+    # Phase 20：两张"只增不减"的表（会话、一次性令牌）。放在记账任务之前，
+    # 这样它删掉的行数也体现在同一轮的 counts 里。
+    WorkerTaskName.maintenance.value,
     # 最后跑：它清的是"这轮刚写不进去"的那张表，顺序无依赖，放最后便于读日志
     WorkerTaskName.worker_runs.value,
 )
@@ -73,6 +83,7 @@ def _run_task(
     settings: Settings,
     sessions: SessionFactory,
     storage: LocalImageStorage,
+    export_storage: ExportStorage,
     budget: Budget,
     dry_run: bool,
     guard: LockGuard | None,
@@ -90,8 +101,31 @@ def _run_task(
         return run_receipts(
             sessions=sessions, settings=settings, budget=budget, dry_run=dry_run, guard=guard
         )
+    if task == WorkerTaskName.exports.value:
+        return run_exports(
+            sessions=sessions,
+            export_storage=export_storage,
+            settings=settings,
+            budget=budget,
+            dry_run=dry_run,
+            guard=guard,
+        )
+    if task == WorkerTaskName.account_deletions.value:
+        return run_account_deletions(
+            sessions=sessions,
+            image_storage=storage,
+            export_storage=export_storage,
+            settings=settings,
+            budget=budget,
+            dry_run=dry_run,
+            guard=guard,
+        )
     if task == WorkerTaskName.worker_runs.value:
         return run_worker_runs(
+            sessions=sessions, settings=settings, budget=budget, dry_run=dry_run, guard=guard
+        )
+    if task == WorkerTaskName.maintenance.value:
+        return run_maintenance(
             sessions=sessions, settings=settings, budget=budget, dry_run=dry_run, guard=guard
         )
     # CLI 已校验过；走到这里说明有人绕过 CLI 调本函数
@@ -103,6 +137,7 @@ def execute_run(
     settings: Settings,
     sessions: SessionFactory,
     storage: LocalImageStorage,
+    export_storage: ExportStorage,
     tasks: tuple[str, ...] = DEFAULT_TASKS,
     dry_run: bool = False,
     stop: threading.Event | None = None,
@@ -111,6 +146,15 @@ def execute_run(
     """跑一轮（每个任务一次）。返回各任务的计数与状态。"""
     run_id = uuid.uuid4().hex
     report = RunReport(run_id=run_id, started_at=utcnow())
+
+    # 删除受理被运维关闭时，**这一类任务整体不跑**：不取行、不加锁、不写墓碑。
+    # 已受理的任务原样留在表里（不取消、不改写），账号也仍然锁定 —— 这是
+    # "回退时先把删除停下来评估"的那一步，不是"取消删除"。
+    if not settings.account_deletion_enabled:
+        paused = WorkerTaskName.account_deletions.value
+        if paused in tasks:
+            tasks = tuple(task for task in tasks if task != paused)
+            logger.warning("task=%s skipped reason=deletion_paused run_id=%s", paused, run_id)
 
     # 一次 run 共享一条总耗时线：慢任务不会把整个 run 拖成"两倍预算"
     deadline = time.monotonic() + settings.worker_run_deadline_s
@@ -132,6 +176,7 @@ def execute_run(
                 settings=settings,
                 sessions=sessions,
                 storage=storage,
+                export_storage=export_storage,
                 budget=budget,
                 dry_run=dry_run,
                 guard=lock_guard,
@@ -181,6 +226,7 @@ def run_forever(
     settings: Settings,
     sessions: SessionFactory,
     storage: LocalImageStorage,
+    export_storage: ExportStorage,
     tasks: tuple[str, ...] = DEFAULT_TASKS,
     stop: threading.Event,
     interval_s: int | None = None,
@@ -199,6 +245,7 @@ def run_forever(
             settings=settings,
             sessions=sessions,
             storage=storage,
+            export_storage=export_storage,
             tasks=tasks,
             stop=stop,
             lock_guard=lock_guard,

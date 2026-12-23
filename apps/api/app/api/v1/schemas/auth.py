@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -144,6 +144,56 @@ class PasswordChangeOut(BaseModel):
     revoked_sessions: int
 
 
+class PasswordResetRequestIn(BaseModel):
+    """`POST /auth/password-reset/request`。**响应对是否存在这个邮箱完全一致**。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailField
+
+
+class PasswordResetConfirmIn(BaseModel):
+    """用邮件里的令牌设置新口令。令牌原文字段名沿用 `token`。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=20, max_length=200, description="邮件里的一次性令牌")
+    new_password: str = Field(description="新口令；不合规则 422")
+
+
+class EmailVerifyConfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=20, max_length=200)
+
+
+class AcceptedOut(BaseModel):
+    """统一受理响应：不透露"这个邮箱有没有账号"，也不回显任何令牌。"""
+
+    status: Literal["accepted"] = "accepted"
+
+
+class AuthCapabilitiesOut(BaseModel):
+    """认证相关的**能力摘要**（Phase 19 补充）。
+
+    只回答"这个部署现在能不能做某件事"，不涉及任何账号、也不含配置值：
+    - `password_reset`：找回密码是否真的能送达（`MAIL_BACKEND` 未启用时为 false）；
+    - `email_verification`：同上，针对已登录用户的邮箱验证。
+
+    界面用它决定"显示入口 / 显示暂未开放说明"，而不是靠试一次请求 ——
+    试一次只会拿到统一的 202，从响应上根本分辨不出信有没有发出去。
+    """
+
+    password_reset: bool
+    email_verification: bool
+
+
+class PasswordResetOut(BaseModel):
+    """重置成功。`revoked_sessions` 让用户知道"所有设备都被踢了"。"""
+
+    revoked_sessions: int
+
+
 class MeOut(BaseModel):
     """`GET /auth/me`（T7）。
 
@@ -158,6 +208,10 @@ class MeOut(BaseModel):
     public_id: uuid.UUID
     display_name: str | None
     email: str | None
+    #: 角色（Phase 16）。前端据它决定是否显示 `/admin` 入口 —— 但这**只是界面提示**，
+    #: 真正的授权在每个管理端点里独立校验。返回自己的角色不泄露任何人的信息
+    #: （本人本来就知道自己有没有后台）。
+    role: Literal["user", "admin"] = "user"
 
 
 class SessionOut(BaseModel):

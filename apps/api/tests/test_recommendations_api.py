@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from app.api.deps import get_llm_client_dep
 from app.llm import LlmClient
 from app.llm.providers import UnconfiguredProvider
+from app.llm.types import TokenUsage
 from app.services.recommendation_service import FallbackReason
 
 from tests.factories import make_user
@@ -101,9 +104,8 @@ def test_empty_wardrobe_returns_200_with_an_honest_empty_state(api_client):
     assert body["candidates"] == []
     assert body["source"] == "rules"
     assert "空" in body["message"]
-    # 天气没接入这件事必须写在响应里，而不是让界面自己猜
     assert body["weather"]["available"] is False
-    assert "没有接入天气" in body["weather"]["note"]
+    assert "未使用天气" in body["weather"]["note"]
 
 
 def test_missing_category_is_named(api_client):
@@ -114,6 +116,29 @@ def test_missing_category_is_named(api_client):
     assert body["status"] == "insufficient_items"
     assert body["candidates"] == []
     assert body["missing_categories"] == ["bottom"]
+
+
+def test_local_weather_changes_composition_and_expires(api_client, items):
+    coat = api_client.post("/api/v1/items", json={"name": "防风外套", "category": "outerwear"})
+    assert coat.status_code == 201
+    now = datetime.now(UTC)
+    weather = {"temperature": 9, "code": 63, "observed_at": int(now.timestamp()), "utc_offset_minutes": 0}
+    payload = {"worn_on": now.date().isoformat(), "weather": weather}
+    cold = api_client.post(BASE, json=payload).json()
+    assert cold["weather"]["available"] and "降水" in cold["weather"]["note"]
+    assert all(any(i["category"] == "outerwear" for i in c["items"]) for c in cold["candidates"])
+    weather.update(temperature=30, code=0)
+    hot = api_client.post(BASE, json=payload).json()
+    assert hot["weather"]["available"] and "轻装" in hot["weather"]["note"]
+    assert all(i["category"] != "outerwear" for c in hot["candidates"] for i in c["items"])
+    yesterday = {**payload, "worn_on": (now.date() - timedelta(days=1)).isoformat()}
+    assert api_client.post(BASE, json=yesterday).json()["weather"]["available"] is False
+    weather["observed_at"] -= 7200
+    stale = api_client.post(BASE, json=payload).json()
+    baseline = api_client.post(BASE, json={}).json()
+    assert not stale["weather"]["available"] and stale["candidates"] == baseline["candidates"]
+    weather["latitude"] = 31
+    assert api_client.post(BASE, json=payload).status_code == 422
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +225,26 @@ def test_model_path_success_marks_the_source(api_client, items, use_provider):
     assert body["candidates"][0]["reasons"] == ["先穿这套，裤型更挺"]
     # 模型只能看到名称/类别/颜色，看不到编号
     assert "item_id" not in provider.prompts[0]
+
+
+def test_model_usage_is_reported_with_source_and_billing(api_client, items, use_provider):
+    """页面要写清"谁的模型、用了多少、费用算谁的"，而不是只给一个适配器名。"""
+    provider = ScriptedProvider(
+        [ranking((1, "这套最基础"))],
+        model="deepseek-v4-pro",
+        label="DeepSeek",
+        billing="personal",
+        usage=TokenUsage(prompt_tokens=512, completion_tokens=64, total_tokens=576),
+    )
+    use_provider(provider)
+
+    body = api_client.post(BASE, json={"use_model": True}).json()
+
+    assert body["source"] == "model"
+    assert body["model"]["provider_label"] == "DeepSeek"
+    assert body["model"]["billing"] == "personal"
+    assert body["model"]["prompt_tokens"] == 512
+    assert body["model"]["completion_tokens"] == 64
 
 
 def test_unconfigured_model_degrades_to_rules(api_client, items, use_provider):

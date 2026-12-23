@@ -1,0 +1,374 @@
+{
+  "schema_version": 1,
+  "provider": "builtin-catalog",
+  "data_source": "demo_catalog",
+  "disclaimer": "当前为内置演示商品目录：商品名称、价格与店铺为演示数据，不代表任何平台的真实在售商品；点击按钮会跳转到对应购物平台搜索同款，实际价格与库存以平台页面为准。",
+  "styles": [
+    { "id": "minimal", "label": "简约" },
+    { "id": "commute", "label": "通勤" },
+    { "id": "japanese", "label": "日系" },
+    { "id": "retro", "label": "复古" },
+    { "id": "sporty", "label": "运动" },
+    { "id": "vacation", "label": "度假" },
+    { "id": "street", "label": "街头" }
+  ],
+  "platforms": [
+    {
+      "id": "taobao",
+      "name": "淘宝",
+      "search_url": "https://s.taobao.com/search?q={q}"
+    },
+    {
+      "id": "jd",
+      "name": "京东",
+      "search_url": "https://search.jd.com/Search?keyword={q}&enc=utf-8"
+    },
+    {
+      "id": "pdd",
+      "name": "拼多多",
+      "search_url": "https://mobile.yangkeduo.com/search_result.html?search_key={q}"
+    }
+  ],
+  "products": [
+    {
+      "id": "t-001",
+      "title": "简约白色圆领纯棉T恤",
+      "category": "top",
+      "color": "白色",
+      "styles": ["minimal", "commute", "japanese"],
+      "price_cents": 7900,
+      "platform": "taobao",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "t-002",
+      "title": "法式复古白色亚麻衬衫",
+      "category": "top",
+      "color": "白色",
+      "styles": ["commute", "retro", "minimal"],
+      "price_cents": 19900,
+      "platform": "jd",
+      "shop": "亚麻生活馆"
+    },
+    {
+      "id": "t-003",
+      "title": "日系米色针织开衫",
+      "category": "top",
+      "color": "米色",
+      "styles": ["japanese", "minimal", "vacation"],
+      "price_cents": 15900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "t-004",
+      "title": "通勤藏蓝真丝衬衫",
+      "category": "top",
+      "color": "藏蓝",
+      "styles": ["commute", "minimal"],
+      "price_cents": 29900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    },
+    {
+      "id": "t-005",
+      "title": "美式复古条纹Polo衫",
+      "category": "top",
+      "color": "藏蓝",
+      "styles": ["retro", "street"],
+      "price_cents": 12900,
+      "platform": "pdd",
+      "shop": "复古星球"
+    },
+    {
+      "id": "t-006",
+      "title": "运动速干灰色圆领T恤",
+      "category": "top",
+      "color": "灰色",
+      "styles": ["sporty"],
+      "price_cents": 6900,
+      "platform": "pdd",
+      "shop": "轻动装备"
+    },
+    {
+      "id": "t-007",
+      "title": "度假印花米色短袖衬衫",
+      "category": "top",
+      "color": "米色",
+      "styles": ["vacation", "japanese"],
+      "price_cents": 9900,
+      "platform": "taobao",
+      "shop": "海岛衣橱"
+    },
+    {
+      "id": "t-008",
+      "title": "街头宽松黑色连帽卫衣",
+      "category": "top",
+      "color": "黑色",
+      "styles": ["street", "sporty"],
+      "price_cents": 14900,
+      "platform": "taobao",
+      "shop": "街头制造"
+    },
+    {
+      "id": "t-009",
+      "title": "简约黑色高领打底衫",
+      "category": "top",
+      "color": "黑色",
+      "styles": ["minimal", "commute"],
+      "price_cents": 8900,
+      "platform": "jd",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "b-001",
+      "title": "通勤黑色直筒西装裤",
+      "category": "bottom",
+      "color": "黑色",
+      "styles": ["commute", "minimal"],
+      "price_cents": 22900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    },
+    {
+      "id": "b-002",
+      "title": "日系米色高腰阔腿裤",
+      "category": "bottom",
+      "color": "米色",
+      "styles": ["japanese", "minimal", "vacation"],
+      "price_cents": 17900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "b-003",
+      "title": "复古水洗直筒牛仔裤",
+      "category": "bottom",
+      "color": "蓝色",
+      "styles": ["retro", "street", "japanese"],
+      "price_cents": 19900,
+      "platform": "taobao",
+      "shop": "复古星球"
+    },
+    {
+      "id": "b-004",
+      "title": "运动黑色束脚运动裤",
+      "category": "bottom",
+      "color": "黑色",
+      "styles": ["sporty"],
+      "price_cents": 12900,
+      "platform": "pdd",
+      "shop": "轻动装备"
+    },
+    {
+      "id": "b-005",
+      "title": "简约卡其多口袋工装短裤",
+      "category": "bottom",
+      "color": "卡其",
+      "styles": ["minimal", "street", "vacation"],
+      "price_cents": 11900,
+      "platform": "pdd",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "b-006",
+      "title": "法式白色A字半身裙",
+      "category": "bottom",
+      "color": "白色",
+      "styles": ["commute", "japanese", "vacation"],
+      "price_cents": 16900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "o-001",
+      "title": "通勤藏蓝修身西装外套",
+      "category": "outerwear",
+      "color": "藏蓝",
+      "styles": ["commute", "minimal"],
+      "price_cents": 49900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    },
+    {
+      "id": "o-002",
+      "title": "日系卡其长款风衣",
+      "category": "outerwear",
+      "color": "卡其",
+      "styles": ["japanese", "commute", "retro"],
+      "price_cents": 39900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "o-003",
+      "title": "复古棕色短款皮夹克",
+      "category": "outerwear",
+      "color": "棕色",
+      "styles": ["retro", "street"],
+      "price_cents": 59900,
+      "platform": "taobao",
+      "shop": "复古星球"
+    },
+    {
+      "id": "o-004",
+      "title": "运动灰色连帽防风外套",
+      "category": "outerwear",
+      "color": "灰色",
+      "styles": ["sporty"],
+      "price_cents": 25900,
+      "platform": "pdd",
+      "shop": "轻动装备"
+    },
+    {
+      "id": "o-005",
+      "title": "简约黑色长款针织开衫",
+      "category": "outerwear",
+      "color": "黑色",
+      "styles": ["minimal", "commute", "japanese"],
+      "price_cents": 18900,
+      "platform": "jd",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "d-001",
+      "title": "法式白色收腰连衣裙",
+      "category": "dress",
+      "color": "白色",
+      "styles": ["vacation", "japanese", "retro"],
+      "price_cents": 32900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "d-002",
+      "title": "通勤黑色针织连衣裙",
+      "category": "dress",
+      "color": "黑色",
+      "styles": ["commute", "minimal"],
+      "price_cents": 27900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    },
+    {
+      "id": "d-003",
+      "title": "度假蓝色碎花长裙",
+      "category": "dress",
+      "color": "蓝色",
+      "styles": ["vacation", "japanese"],
+      "price_cents": 23900,
+      "platform": "pdd",
+      "shop": "海岛衣橱"
+    },
+    {
+      "id": "s-001",
+      "title": "简约白色低帮帆布鞋",
+      "category": "shoes",
+      "color": "白色",
+      "styles": ["minimal", "street", "japanese"],
+      "price_cents": 15900,
+      "platform": "taobao",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "s-002",
+      "title": "通勤黑色牛皮乐福鞋",
+      "category": "shoes",
+      "color": "黑色",
+      "styles": ["commute", "minimal", "retro"],
+      "price_cents": 29900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    },
+    {
+      "id": "s-003",
+      "title": "运动灰色缓震跑鞋",
+      "category": "shoes",
+      "color": "灰色",
+      "styles": ["sporty"],
+      "price_cents": 35900,
+      "platform": "jd",
+      "shop": "轻动装备"
+    },
+    {
+      "id": "s-004",
+      "title": "日系棕色软木凉鞋",
+      "category": "shoes",
+      "color": "棕色",
+      "styles": ["japanese", "vacation"],
+      "price_cents": 18900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "s-005",
+      "title": "复古白色低帮板鞋",
+      "category": "shoes",
+      "color": "白色",
+      "styles": ["street", "retro", "sporty"],
+      "price_cents": 21900,
+      "platform": "pdd",
+      "shop": "复古星球"
+    },
+    {
+      "id": "a-001",
+      "title": "简约黑色头层牛皮腰带",
+      "category": "accessory",
+      "color": "黑色",
+      "styles": ["commute", "minimal"],
+      "price_cents": 7900,
+      "platform": "jd",
+      "shop": "基本款研究所"
+    },
+    {
+      "id": "a-002",
+      "title": "日系米色帆布托特包",
+      "category": "accessory",
+      "color": "米色",
+      "styles": ["japanese", "minimal", "vacation"],
+      "price_cents": 9900,
+      "platform": "taobao",
+      "shop": "森系衣橱"
+    },
+    {
+      "id": "a-003",
+      "title": "复古棕色油蜡皮邮差包",
+      "category": "accessory",
+      "color": "棕色",
+      "styles": ["retro", "street", "commute"],
+      "price_cents": 19900,
+      "platform": "taobao",
+      "shop": "复古星球"
+    },
+    {
+      "id": "a-004",
+      "title": "运动灰色透气棒球帽",
+      "category": "accessory",
+      "color": "灰色",
+      "styles": ["sporty", "street"],
+      "price_cents": 6900,
+      "platform": "pdd",
+      "shop": "轻动装备"
+    },
+    {
+      "id": "a-005",
+      "title": "度假卡其草编遮阳帽",
+      "category": "accessory",
+      "color": "卡其",
+      "styles": ["vacation", "japanese"],
+      "price_cents": 8900,
+      "platform": "taobao",
+      "shop": "海岛衣橱"
+    },
+    {
+      "id": "a-006",
+      "title": "通勤藏蓝真丝小方巾",
+      "category": "accessory",
+      "color": "藏蓝",
+      "styles": ["commute", "minimal"],
+      "price_cents": 12900,
+      "platform": "jd",
+      "shop": "职场衣装"
+    }
+  ]
+}

@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +60,9 @@ def test_upload_root_refuses_dangerous_directories(monkeypatch, tmp_path):
             safe_upload_root(_settings(str(dangerous)))
 
     # 正常的临时目录可以通过（不存在的子目录也算正常：没有文件可删）
-    assert safe_upload_root(_settings(str(tmp_path / "uploads"))) == (tmp_path / "uploads").resolve()
+    assert (
+        safe_upload_root(_settings(str(tmp_path / "uploads"))) == (tmp_path / "uploads").resolve()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +82,16 @@ def wiring(monkeypatch):
         "status": [],
     }
     state = SimpleNamespace(
-        settings=SimpleNamespace(worker_interval_s=300, database_url="postgresql+psycopg://x/y"),
+        settings=SimpleNamespace(
+            worker_interval_s=300,
+            database_url="postgresql+psycopg://x/y",
+            # `main()` 会用它在 text/json 之间切换日志格式（Phase 16）
+            log_format=SimpleNamespace(value="text"),
+            # Phase 20：`status --check` 会量卷容量
+            upload_dir="/tmp/wearmind-fake",
+            export_dir="/tmp/wearmind-fake-exports",
+            worker_disk_warn_percent=85,
+        ),
         report=None,
         lock_granted=True,
         raise_on_lock=False,
@@ -114,9 +128,11 @@ def wiring(monkeypatch):
 
     monkeypatch.setattr(cli, "load_settings", lambda: state.settings)
     monkeypatch.setattr(cli, "safe_upload_root", lambda _settings: Path("/tmp/wearmind-fake"))
+    monkeypatch.setattr(cli, "safe_export_root", lambda _settings: Path("/tmp/wearmind-fake-exports"))
     monkeypatch.setattr(cli, "build_engine", lambda _settings: _Engine())
     monkeypatch.setattr(cli, "build_session_factory", lambda _engine: object())
     monkeypatch.setattr(cli, "LocalImageStorage", lambda _root: object())
+    monkeypatch.setattr(cli, "ExportStorage", lambda _root: object())
     monkeypatch.setattr(cli, "AdvisoryLock", _Lock)
     monkeypatch.setattr(cli, "execute_run", _execute_run)
     monkeypatch.setattr(cli, "run_forever", _run_forever)
@@ -125,6 +141,8 @@ def wiring(monkeypatch):
         cli, "recent_runs", lambda sessions, limit: calls["status"].append(limit) or []
     )
     monkeypatch.setattr(cli, "health_snapshot", lambda sessions: state.snapshot)
+    # 默认"看不到任何卷"：CLI 测试不该依赖跑测试那台机器的磁盘占用
+    monkeypatch.setattr(cli, "volume_usage", lambda paths: {})
     state.calls = calls
     state.report = RunReport(
         run_id="a" * 32,
@@ -199,8 +217,16 @@ def test_status_command_lists_recent_runs(wiring):
     assert wiring.calls["status"] == [3]
 
 
-def test_tasks_default_to_all_three(wiring):
-    assert cli._parse_tasks(None) == ("draft_images", "receipts", "worker_runs")
+def test_tasks_default_to_every_known_task(wiring):
+    """默认任务清单 = 枚举全集：漏一个就等于"那个表永远不会被清"。"""
+    assert cli._parse_tasks(None) == (
+        "account_deletions",
+        "exports",
+        "draft_images",
+        "receipts",
+        "maintenance",
+        "worker_runs",
+    )
     assert cli._parse_tasks(" receipts , draft_images ") == ("receipts", "draft_images")
 
 
@@ -208,7 +234,9 @@ def test_status_check_is_healthy_without_dead_or_failed(wiring):
     wiring.snapshot = {
         "dead": 0,
         "pending": 2,
-        "latest": [{"task": "receipts", "status": "ok", "started_at": utcnow(), "error_class": None}],
+        "latest": [
+            {"task": "receipts", "status": "ok", "started_at": utcnow(), "error_class": None}
+        ],
     }
     assert cli.main(["status", "--check"]) == cli.EXIT_OK
 
@@ -224,7 +252,12 @@ def test_status_check_flags_failed_last_run(wiring):
         "dead": 0,
         "pending": 0,
         "latest": [
-            {"task": "draft_images", "status": "failed", "started_at": utcnow(), "error_class": "OperationalError"}
+            {
+                "task": "draft_images",
+                "status": "failed",
+                "started_at": utcnow(),
+                "error_class": "OperationalError",
+            }
         ],
     }
     assert cli.main(["status", "--check"]) == cli.EXIT_UNHEALTHY
@@ -234,6 +267,30 @@ def test_status_without_check_ignores_dead(wiring):
     """普通 `status` 是给人看的，不用退出码表达健康 —— 否则脚本会误判。"""
     wiring.snapshot = {"dead": 5, "pending": 0, "latest": []}
     assert cli.main(["status"]) == cli.EXIT_OK
+
+
+def test_status_check_treats_disk_pressure_as_unhealthy(wiring, monkeypatch):
+    """墓碑为 0、没有失败任务，但卷快满了 —— 仍然要红。
+
+    这条独立于 `dead`：磁盘满会让下一轮连执行记录都写不进去，等它自己恢复
+    是不可能的。
+    """
+    monkeypatch.setattr(
+        cli, "volume_usage", lambda paths: {"uploads": 95.0, "exports": 12.0}
+    )
+    assert cli.main(["status", "--check"]) == cli.EXIT_UNHEALTHY
+
+
+def test_status_check_accepts_disk_below_threshold(wiring, monkeypatch):
+    monkeypatch.setattr(
+        cli, "volume_usage", lambda paths: {"uploads": 84.9, "exports": 12.0}
+    )
+    assert cli.main(["status", "--check"]) == cli.EXIT_OK
+
+
+def test_status_check_does_not_invent_pressure_from_missing_paths(wiring):
+    """容器外跑 `status` 时目录不存在：不能把"看不到"说成"满了"。"""
+    assert cli.main(["status", "--check"]) == cli.EXIT_OK
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +334,7 @@ def _run_forever(monkeypatch, reports, stop, interval_s=300):
         settings=SimpleNamespace(worker_interval_s=interval_s, worker_file_backoff_max_s=3600),
         sessions=None,
         storage=None,
+        export_storage=None,
         stop=stop,
         interval_s=interval_s,
     )
@@ -302,3 +360,58 @@ def test_daemon_resets_backoff_after_a_success(monkeypatch):
 
     assert _run_forever(monkeypatch, [_report("failed"), _report("ok"), _report("ok")], stop) == 0
     assert stop.waits == [600, 300, 300]
+
+
+# ---------------------------------------------------------------------------
+# 日志：与 API 共用脱敏 formatter（Phase 16 修正）
+#
+# 修之前 Worker 用 `logging.basicConfig`，装的是裸 formatter：`RedactionFilter` 只
+# 处理 `record.msg`，而异常堆栈是 formatter 在过滤器**之后**渲染的 —— 于是同一条
+# 规则在 API 上生效、在 Worker 上漏。这两条用**合成**凭据验证实际输出。
+# ---------------------------------------------------------------------------
+
+_SYNTH_DSN = "postgresql+psycopg://wmuser:synthetic-pw-do-not-use@db:5432/wm"
+
+
+@pytest.fixture
+def restore_logging():
+    """`setup_logging` 会清掉 root 的 handler：测完必须还原，否则污染别的用例。"""
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    level = root.level
+    try:
+        yield
+    finally:
+        root.handlers[:] = saved
+        root.setLevel(level)
+
+
+def test_worker_json_logs_use_the_shared_formatter_and_mask_secrets(capsys, restore_logging):
+    cli._setup_logging("json")
+    logging.getLogger("wearmind.worker.test").warning("connect failed: %s", _SYNTH_DSN)
+
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    payload = json.loads(line)  # 仍然是合法 JSON，说明脱敏没破坏结构
+    assert "synthetic-pw-do-not-use" not in line
+    assert "<redacted>" in payload["message"]
+    assert payload["level"] == "WARNING"
+
+
+def test_worker_text_logs_mask_the_exception_chain(capsys, restore_logging):
+    """`logger.exception` 的堆栈也必须脱敏 —— 这是 `basicConfig` 时期漏掉的那条路。"""
+    cli._setup_logging("text")
+    logger = logging.getLogger("wearmind.worker.test")
+    try:
+        raise RuntimeError(f"driver said: {_SYNTH_DSN}")
+    except RuntimeError:
+        logger.exception("cleanup failed")
+
+    out = capsys.readouterr().out
+    assert "synthetic-pw-do-not-use" not in out
+    assert "Traceback" in out, "堆栈要保留，否则排障变成猜谜"
+    assert "<redacted>" in out
+
+
+def test_worker_log_timestamps_stay_utc_timezone_independent():
+    """格式化的时区基准是 UTC，不随宿主机时区漂移。"""
+    assert logging.Formatter.converter is time.gmtime

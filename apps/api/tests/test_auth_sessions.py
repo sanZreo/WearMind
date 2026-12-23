@@ -56,14 +56,19 @@ def _set_session_state(db_session, token: str, **columns: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_me_returns_the_full_email_and_exactly_three_fields(api_client):
-    """B-5：返回**完整**邮箱（本人看自己不需要脱敏），且不多带字段。"""
+def test_me_returns_the_full_email_and_no_extra_fields(api_client):
+    """B-5：返回**完整**邮箱（本人看自己不需要脱敏），且不多带字段。
+
+    Phase 16 增加 `role`：前端据此决定是否显示 `/admin` 入口。它只有两个取值
+    且只描述**本人**，因此不构成对他人的信息泄漏；授权仍由每个管理端点独立校验。
+    """
     email = _email()
     reg = _register(api_client, email)
 
     body = api_client.get(f"{BASE}/me").json()
 
-    assert set(body) == {"public_id", "display_name", "email"}
+    assert set(body) == {"public_id", "display_name", "email", "role"}
+    assert body["role"] == "user"
     assert body["public_id"] == reg.json()["user"]["public_id"]
     assert body["email"] == email
 

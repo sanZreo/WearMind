@@ -14,13 +14,20 @@ Alembic 的 `target_metadata` 只包含「已经被 import 过的」模型类。
 from __future__ import annotations
 
 from app.db.base import Base, TimestampMixin
+from app.models.admin_audit import AdminAuditLog
 from app.models.auth_identity import AuthIdentity
 from app.models.auth_session import Session
 from app.models.cleanup_tombstone import CleanupTombstone
+from app.models.data_lifecycle import AccountDeletionJob, AuthToken, DataExportJob
 from app.models.draft_image import DraftImage
 from app.models.enums import (
+    AdminAction,
+    AdminAuditResult,
+    AuthTokenPurpose,
     CleanupKind,
     CleanupState,
+    DeletionState,
+    ExportState,
     FeedbackReason,
     FeedbackVerdict,
     ImageContentType,
@@ -28,15 +35,22 @@ from app.models.enums import (
     OutfitOccasion,
     PreferenceKind,
     PreferenceSource,
+    UserRole,
+    UserStatus,
     WorkerRunStatus,
     WorkerTaskName,
 )
 from app.models.item import Item
 from app.models.item_image import ItemImage
+from app.models.model_catalog import ModelCatalogEntry, ModelProvider
 from app.models.outfit import Outfit, OutfitItem
 from app.models.preference import PreferenceTag
 from app.models.recommendation import RecommendationFeedback, RecommendationReceipt
+from app.models.shopping_favorite import ShoppingFavorite
+from app.models.shopping_preference import ShoppingPreference
+from app.models.system_setting import REGISTRATION_OPEN_KEY, SystemSetting
 from app.models.user import User
+from app.models.user_model import UserModelConfig, UserModelSelection
 from app.models.worker_run import WorkerRun
 
 #: ⚠️ `Session` 这个名字与 `sqlalchemy.orm.Session` 同名（表名 `sessions`，
@@ -44,18 +58,33 @@ from app.models.worker_run import WorkerRun
 #: 例如 `from sqlalchemy.orm import Session as DbSession`。
 #: 这里不改成 `AuthSession`：类名是设计的一部分，改名字会让文档与代码对不上。
 __all__ = [
+    "REGISTRATION_OPEN_KEY",
+    "AccountDeletionJob",
+    "AdminAction",
+    "AdminAuditLog",
+    "AdminAuditResult",
     "AuthIdentity",
+    "AuthToken",
+    "AuthTokenPurpose",
     "Base",
     "CleanupKind",
     "CleanupState",
     "CleanupTombstone",
+    "DataExportJob",
+    "DeletionState",
     "DraftImage",
+    "ExportState",
     "FeedbackReason",
     "FeedbackVerdict",
     "ImageContentType",
     "Item",
     "ItemCategory",
     "ItemImage",
+    "ModelCatalogEntry",
+    "ModelProtocol",
+    "ModelProvider",
+    "ModelSource",
+    "ModelTestStatus",
     "Outfit",
     "OutfitItem",
     "OutfitOccasion",
@@ -65,8 +94,15 @@ __all__ = [
     "RecommendationFeedback",
     "RecommendationReceipt",
     "Session",
+    "ShoppingFavorite",
+    "ShoppingPreference",
+    "SystemSetting",
     "TimestampMixin",
     "User",
+    "UserModelConfig",
+    "UserModelSelection",
+    "UserRole",
+    "UserStatus",
     "WorkerRun",
     "WorkerRunStatus",
     "WorkerTaskName",

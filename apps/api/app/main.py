@@ -73,10 +73,8 @@ def create_app() -> FastAPI:
         version=settings.app_version,
         description=(
             "WearMind —— AI 个人穿搭顾问后端。\n\n"
-            f"当前阶段：Phase 2（衣物 CRUD + 仓储层用户隔离）。接口挂在 `{settings.api_v1_prefix}` 下。\n\n"
-            "⚠️ 认证尚未实现：当前的用户身份来自**开发环境注入**"
-            "（APP_ENV=development 且开启 DEV_USER_ENABLED），"
-            "非开发环境调用需要身份的接口一律返回 401。"
+            f"接口挂在 `{settings.api_v1_prefix}` 下。\n\n"
+            "认证：服务端有状态会话（HttpOnly Cookie）+ CSRF；未登录访问受保护接口返回 401。"
         ),
         lifespan=lifespan,
         # 生产环境不暴露交互式文档与 schema：它们是**未认证**的接口清单，

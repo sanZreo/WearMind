@@ -81,9 +81,18 @@ class DraftCapabilityOut(BaseModel):
 
     available: bool
     provider: str | None
+    #: 面向用户的供应商名（个人配置展示名 / 「服务端公共模型」）
+    provider_label: str | None = None
     model: str | None
     fake: bool = Field(description="true = 结果来自测试适配器，界面必须标「测试数据」")
     reason: str | None = Field(description="不可用原因；可用时为 null")
+    #: 机器可读原因码：`vision_not_selected` 时前端应给出「去设置选择视觉模型」的入口。
+    #: 其余可能是 `vision_config_disabled` / `vision_config_unavailable` /
+    #: `vision_not_configured` / `unsupported_capability` / `privacy_local_only`。
+    reason_code: str | None = None
+    #: 只有视觉探针真的成功过才是 true；null = 无从判断（**不是**"已验证"）
+    vision_verified: bool | None = None
+    billing: str = Field(default="none", description="`personal` / `public` / `none`")
     max_asset_bytes: int = Field(description="单张图片字节上限（前端可据此预检）")
     asset_ttl_hours: int = Field(description="临时资产有效期（小时）")
 

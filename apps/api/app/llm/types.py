@@ -65,6 +65,12 @@ class ModelInfo:
     fake: bool = False
     #: 不可用的原因（仅 `UnconfiguredProvider` 填写）。只写"缺哪项配置"这类元信息。
     unavailable_reason: str | None = None
+    #: 面向用户展示的供应商名（如「DeepSeek」）。None = 用适配器名。
+    #: 适配器名（`openai_compat`）是给日志看的，不该出现在界面上的"模型来源"里。
+    label: str | None = None
+    #: 这次调用花的是谁的钱：`personal`（用户自己的 Key）/ `public`（服务端额度）
+    #: / `none`（没有真正调用）。界面据此写明费用归属，而不是猜。
+    billing: str = "none"
 
     def supports(self, capability: Capability) -> bool:
         return capability in self.capabilities

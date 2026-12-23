@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from app.core.config import Settings
-from app.llm import LlmClient
+from app.llm import LlmClient, TokenUsage
 from app.llm.errors import LlmTimeout
 from app.llm.providers import FakeProvider, UnconfiguredProvider
 from app.models.draft_image import DraftImage
@@ -26,6 +26,7 @@ from app.services.draft_service import (
     STATUS_UNAVAILABLE,
     DraftAssetNotFound,
     DraftService,
+    VisionSelection,
 )
 from app.services.item_draft import DraftOrigin
 from app.services.llm_fallback import FallbackReason
@@ -143,13 +144,16 @@ def make_service(
     provider: object | None = None,
     assets: list[_Asset] | None = None,
     files: dict[str, bytes] | None = None,
+    vision: VisionSelection | None = None,
     **settings_overrides: object,
 ):
     settings = make_settings(**settings_overrides)
     llm = LlmClient(settings, provider=provider or ScriptedProvider(vision=True))  # type: ignore[arg-type]
     repo = _DraftRepo(assets if assets is not None else [_Asset()])
     storage = _Storage(files if files is not None else {"a" * 32 + ".jpg": b"jpeg"})
-    service = DraftService(drafts=repo, storage=storage, llm=llm, settings=settings)  # type: ignore[arg-type]
+    service = DraftService(  # type: ignore[arg-type]
+        drafts=repo, storage=storage, llm=llm, settings=settings, vision=vision
+    )
     return service, repo, storage
 
 
@@ -202,6 +206,49 @@ def test_privacy_local_only_blocks_recognition():
     assert capability.reason and "隐私" in capability.reason
 
 
+def test_unavailable_without_a_selection_tells_the_user_where_to_go():
+    """没选视觉模型时不能只说"不可用" —— 要说清下一步去哪选。"""
+    service, _repo, _storage = make_service(
+        provider=UnconfiguredProvider(provider="online", model="m", reason="未配置"),
+        vision=VisionSelection(source="none"),
+    )
+
+    capability = service.capability()
+
+    assert capability.available is False
+    assert capability.reason_code == "vision_not_selected"
+    assert capability.reason and "设置" in capability.reason
+
+
+def test_disabled_personal_config_is_named_as_such():
+    service, _repo, _storage = make_service(
+        provider=UnconfiguredProvider(provider="online", model="m", reason="未配置"),
+        vision=VisionSelection(source="personal", label="我的 DeepSeek", enabled=False),
+    )
+
+    capability = service.capability()
+
+    assert capability.reason_code == "vision_config_disabled"
+    assert capability.reason and "停用" in capability.reason
+
+
+def test_vision_verified_is_not_inferred_from_being_configured():
+    """配好了 ≠ 验证过。未验证时仍可用，但必须如实标成「未验证」。"""
+    service, _repo, _storage = make_service(
+        provider=ScriptedProvider(vision=True),
+        vision=VisionSelection(
+            source="personal", label="我的 DeepSeek", model="deepseek-flash",
+            enabled=True, vision_verified=False,
+        ),
+    )
+
+    capability = service.capability()
+
+    assert capability.available is True
+    assert capability.vision_verified is False
+    assert capability.provider_label == "我的 DeepSeek"
+
+
 # ---------------------------------------------------------------------------
 # 识别
 # ---------------------------------------------------------------------------
@@ -235,6 +282,40 @@ def test_successful_recognition_returns_a_vision_draft():
     assert len(provider.vision_calls) == 1
     # 发出去的只有字节与提示词，没有路径
     assert provider.vision_calls[0].media_type == "image/jpeg"
+
+
+def test_recognition_reports_real_usage_and_billing():
+    """页面要能写清"谁做的这次识别、花的是谁的额度、用了多少 token"。"""
+    provider = ScriptedProvider(
+        vision=True,
+        vision_responses=[VALID],
+        model="deepseek-flash",
+        label="DeepSeek",
+        billing="personal",
+        usage=TokenUsage(prompt_tokens=812, completion_tokens=96, total_tokens=908),
+    )
+    service, _repo, _storage = make_service(provider=provider)
+
+    outcome = service.recognize(1)
+
+    assert outcome.status == STATUS_OK
+    assert outcome.model is not None
+    assert outcome.model.label == "DeepSeek"
+    assert outcome.model.billing == "personal"
+    assert outcome.model.prompt_tokens == 812
+    assert outcome.model.completion_tokens == 96
+
+
+def test_provider_without_usage_reports_null_not_zero():
+    """供应商没返回 usage 时写 null —— 0 会被读成"真的用了 0 个 token"。"""
+    provider = ScriptedProvider(vision=True, vision_responses=[VALID])
+    service, _repo, _storage = make_service(provider=provider)
+
+    outcome = service.recognize(1)
+
+    assert outcome.model is not None
+    assert outcome.model.prompt_tokens is None
+    assert outcome.model.completion_tokens is None
 
 
 def test_fake_recognition_is_labelled_and_explained():

@@ -15,10 +15,11 @@ HTTP 层已经用 pydantic 校验过一遍（超长备注、越界 variant 都�
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 
 from app.models.enums import OutfitOccasion
+from app.services.outfit_weather import OutfitWeather
 from app.services.recommendation_service import RecommendationResult, RecommendationService
 from app.services.recommendation_tools import ToolName, ToolRegistry
 from app.services.workflow import StepRecorder, StepStatus, WorkflowInputRejected
@@ -56,6 +57,7 @@ class RecommendationInput:
     note: str | None
     variant: int
     use_model: bool
+    weather: OutfitWeather | None = None
 
 
 def run_recommendation(
@@ -72,6 +74,9 @@ def run_recommendation(
     with recorder.step("validate_input"):
         worn_on = request.worn_on or date.today()
         _assert_bounds(request)
+        weather = request.weather
+        if weather and not weather.applies_to(worn_on, datetime.now(UTC)):
+            weather = None
 
     # 工具层是唯一的数据入口：固定白名单、结构化参数、全部只读。
     tools = ToolRegistry(service)
@@ -101,7 +106,10 @@ def run_recommendation(
         time_budget_s=recorder.remaining_s(),
         disliked_signatures=signals.disliked,
         liked_signatures=signals.liked,
+        weather=weather,
     )
+    if weather and result.candidates:
+        result = replace(result, weather=weather)
 
     if result.fallback_reason is not None:
         # 结果可用，但有一条路径降级了 —— 终态要如实标成 completed_degraded。

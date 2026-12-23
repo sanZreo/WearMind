@@ -20,6 +20,7 @@ dependencies = [
     # multipart/form-data 解析（FastAPI 的 UploadFile 依赖它，且不会自动装）
     "python-multipart>=0.0.20",
     "httpx2>=2.0.0",
+    "cryptography>=43.0",
 ]
 
 [build-system]

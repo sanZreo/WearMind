@@ -33,13 +33,16 @@ import pytest
 from app.core.config import Settings
 from app.db.retention import due_receipt_ids, expired_draft_ids, utcnow
 from app.db.session import CommitOutcomeUnknown
+from app.models.auth_session import Session as AuthSession
 from app.models.cleanup_tombstone import CleanupTombstone
+from app.models.data_lifecycle import AuthToken
 from app.models.draft_image import DraftImage
-from app.models.enums import CleanupState
+from app.models.enums import CleanupKind, CleanupState
 from app.models.item import Item
 from app.models.item_image import ItemImage
 from app.models.recommendation import RecommendationFeedback, RecommendationReceipt
 from app.models.worker_run import WorkerRun
+from app.services.export_storage import ExportStorage
 from app.services.image_storage import LocalImageStorage
 from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
@@ -49,6 +52,7 @@ from wearmind_worker.cleanup import (
     Budget,
     _delete_file,
     run_draft_images,
+    run_maintenance,
     run_receipts,
     run_worker_runs,
 )
@@ -74,7 +78,9 @@ class Rig:
     factory: sessionmaker
     settings: Settings
     storage: LocalImageStorage
+    export_storage: ExportStorage
     root: Path
+    export_root: Path
 
     def session(self) -> Session:
         return self.factory()
@@ -109,6 +115,8 @@ def rig(db_engine, tmp_path) -> Rig:
     factory = sessionmaker(bind=connection, autoflush=False, expire_on_commit=False)
     root = tmp_path / "uploads"
     root.mkdir()
+    export_root = tmp_path / "exports"
+    export_root.mkdir()
     settings = Settings(
         _env_file=None,
         database_url=FAKE_DSN,
@@ -127,7 +135,9 @@ def rig(db_engine, tmp_path) -> Rig:
             factory=factory,
             settings=settings,
             storage=LocalImageStorage(root),
+            export_storage=ExportStorage(export_root),
             root=root,
+            export_root=export_root,
         )
     finally:
         if transaction.is_active:
@@ -452,6 +462,7 @@ def test_invalid_key_is_dead_immediately(rig, alice):
         rig.factory,
         rig.storage,
         rig.settings,
+        kind=CleanupKind.draft_image,
         tomb_id=tomb.id,
         key="../../etc/passwd",
         attempts=0,
@@ -559,20 +570,26 @@ def test_stop_before_start_does_nothing(rig, alice):
 
 
 def test_dry_run_changes_nothing(rig, alice):
+    baseline = rig.count(WorkerRun)
     _, key, path = _draft(rig, alice, delta=timedelta(hours=-1))
     _receipt(rig, alice, expires_in_hours=-1)
 
     report = execute_run(
-        settings=rig.settings, sessions=rig.factory, storage=rig.storage, dry_run=True
+        settings=rig.settings,
+        sessions=rig.factory,
+        storage=rig.storage,
+        export_storage=rig.export_storage,
+        dry_run=True,
     )
 
-    assert report.outcomes[0].counts["rows_expired"] == 1
-    assert report.outcomes[1].counts["receipts_due"] == 1
+    by_task = {outcome.task: outcome for outcome in report.outcomes}
+    assert by_task["draft_images"].counts["rows_expired"] == 1
+    assert by_task["receipts"].counts["receipts_due"] == 1
     assert path.exists()
     assert rig.count(DraftImage) == 1
     assert rig.keys() == []
     assert rig.count(RecommendationReceipt) == 1
-    assert rig.count(WorkerRun) == 0, "dry-run 连执行记录都不写"
+    assert rig.count(WorkerRun) == baseline, "dry-run 连执行记录都不写"
     assert rig.files() == {key}, "文件一个都不能少"
 
 
@@ -580,10 +597,23 @@ def test_run_records_are_written_without_sensitive_details(rig, alice, caplog):
     _, key, _ = _draft(rig, alice, delta=timedelta(hours=-1))
 
     with caplog.at_level(logging.INFO, logger="wearmind.worker"):
-        execute_run(settings=rig.settings, sessions=rig.factory, storage=rig.storage)
+        execute_run(
+            settings=rig.settings,
+            sessions=rig.factory,
+            storage=rig.storage,
+            export_storage=rig.export_storage,
+        )
 
-    rows = recent_runs(rig.factory, limit=5)
-    assert {row["task"] for row in rows} == {"draft_images", "receipts", "worker_runs"}
+    # 每任务一行；limit 必须 >= 任务数，否则最早那条会被截掉（本题就踩过）
+    rows = recent_runs(rig.factory, limit=10)
+    assert {row["task"] for row in rows} == {
+        "account_deletions",
+        "exports",
+        "draft_images",
+        "receipts",
+        "maintenance",
+        "worker_runs",
+    }
     assert all(row["counts"] for row in rows)
 
     logged = "\n".join(record.getMessage() for record in caplog.records)
@@ -1002,6 +1032,7 @@ def test_runs_task_honours_the_configured_retention(rig, alice):
 
 
 def test_runs_task_respects_the_round_quota(rig, alice):
+    baseline = rig.count(WorkerRun)
     for _ in range(5):
         _worker_run(rig, days_ago=60)
 
@@ -1011,10 +1042,11 @@ def test_runs_task_respects_the_round_quota(rig, alice):
 
     assert outcome.counts["runs_deleted"] == 2
     assert outcome.status == "partial"
-    assert rig.count(WorkerRun) == 3
+    assert rig.count(WorkerRun) == baseline + 3
 
 
 def test_runs_task_dry_run_counts_without_writing(rig, alice):
+    baseline = rig.count(WorkerRun)
     _worker_run(rig, days_ago=60)
     _worker_run(rig, days_ago=61)
 
@@ -1023,7 +1055,106 @@ def test_runs_task_dry_run_counts_without_writing(rig, alice):
     )
 
     assert outcome.counts["runs_due"] == 2
-    assert rig.count(WorkerRun) == 2, "dry-run 不能删任何东西"
+    assert rig.count(WorkerRun) == baseline + 2, "dry-run 不能删任何东西"
+
+
+# ---------------------------------------------------------------------------
+# 会话与一次性令牌的清理（Phase 20）
+# ---------------------------------------------------------------------------
+
+
+def _session_row(
+    rig: Rig, user, *, absolute_days_ago: float, revoked: bool = False
+) -> int:
+    """插一条会话；`absolute_days_ago` 为正是"已经到期多少天"。"""
+    now = utcnow()
+    absolute = now + timedelta(days=-absolute_days_ago)
+    with rig.session() as session:
+        row = AuthSession(
+            user_id=user.id,
+            token_hash=secrets.token_bytes(32),
+            issued_at=now - timedelta(days=60),
+            last_seen_at=now,
+            absolute_expires_at=absolute,
+            revoked_at=now if revoked else None,
+            revoked_reason="logout" if revoked else None,
+        )
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def _auth_token(rig: Rig, user, *, expires_days_ago: float) -> int:
+    """插一条一次性令牌；`expires_days_ago` 为正是"已经过期多少天"。"""
+    with rig.session() as session:
+        row = AuthToken(
+            user_id=user.id,
+            purpose="password_reset",
+            token_hash=secrets.token_bytes(32),
+            expires_at=utcnow() + timedelta(days=-expires_days_ago),
+        )
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def test_maintenance_deletes_only_rows_past_retention(rig, alice, bob):
+    """过期 30 天的删；未到期、已撤销但未到绝对期的一律留。
+
+    "已撤销"看起来没用了，但 `revoked_reason` 是排障主线 —— 与
+    `purge_expired` 的取舍一致：清理是为了控表大小，不是抹证据。
+    """
+    old_session = _session_row(rig, alice, absolute_days_ago=30)
+    revoked_recent = _session_row(rig, alice, absolute_days_ago=-10, revoked=True)
+    live = _session_row(rig, alice, absolute_days_ago=-5)
+    old_token = _auth_token(rig, alice, expires_days_ago=30)
+    fresh_token = _auth_token(rig, bob, expires_days_ago=-1)
+
+    outcome = run_maintenance(
+        sessions=rig.factory, settings=rig.settings, budget=_budget()
+    )
+
+    assert outcome.counts == {"sessions_deleted": 1, "tokens_deleted": 1}
+    assert outcome.status == "ok"
+    with rig.session() as session:
+        remaining_sessions = set(session.execute(select(AuthSession.id)).scalars().all())
+        remaining_tokens = set(session.execute(select(AuthToken.id)).scalars().all())
+    assert old_session not in remaining_sessions
+    assert {revoked_recent, live} <= remaining_sessions
+    assert remaining_tokens == {fresh_token}, "未到期的令牌不能删"
+    assert old_token not in remaining_tokens
+
+
+def test_maintenance_dry_run_counts_without_deleting(rig, alice):
+    _session_row(rig, alice, absolute_days_ago=30)
+    _session_row(rig, alice, absolute_days_ago=31)
+    _auth_token(rig, alice, expires_days_ago=30)
+
+    outcome = run_maintenance(
+        sessions=rig.factory, settings=rig.settings, budget=_budget(), dry_run=True
+    )
+
+    assert outcome.counts["sessions_due"] == 2
+    assert outcome.counts["tokens_due"] == 1
+    assert outcome.counts["sessions_deleted"] == 0
+    with rig.session() as session:
+        assert len(list(session.execute(select(AuthSession.id)).scalars())) == 2
+        assert len(list(session.execute(select(AuthToken.id)).scalars())) == 1
+
+
+def test_maintenance_respects_budget_and_reports_partial(rig, alice):
+    """上限 2 条时只删 2 条，剩下的下一轮继续 —— 不能一次扫成大事务。"""
+    for _ in range(3):
+        _session_row(rig, alice, absolute_days_ago=30)
+
+    outcome = run_maintenance(
+        sessions=rig.factory, settings=rig.settings, budget=_budget(2)
+    )
+
+    assert outcome.counts["sessions_deleted"] == 2
+    assert outcome.status == "partial"
+    with rig.session() as session:
+        assert len(list(session.execute(select(AuthSession.id)).scalars())) == 1
 
 
 # ---------------------------------------------------------------------------

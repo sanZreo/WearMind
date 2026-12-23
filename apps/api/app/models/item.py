@@ -31,14 +31,22 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
-from app.models.enums import ItemCategory
+from app.models.enums import ItemCategory, ItemSeason, ItemThickness, OutfitOccasion
 
 if TYPE_CHECKING:
     from app.models.item_image import ItemImage
     from app.models.user import User
 
+#: Phase 23：衣物的可选属性。空值表示"未填写"，不编默认值。
+MAX_MATERIAL_LENGTH = 32
+MAX_BRAND_LENGTH = 40
+MAX_SIZE_LENGTH = 16
+
 # 从 Python 枚举生成 CHECK 值列表，保证单一事实来源
 _CATEGORY_IN = ", ".join(f"'{value}'" for value in ItemCategory.values())
+_SEASON_IN = ", ".join(f"'{value}'" for value in ItemSeason.values())
+_THICKNESS_IN = ", ".join(f"'{value}'" for value in ItemThickness.values())
+_OCCASION_IN = ", ".join(f"'{value}'" for value in OutfitOccasion.values())
 
 
 class Item(Base, TimestampMixin):
@@ -54,6 +62,25 @@ class Item(Base, TimestampMixin):
         CheckConstraint("length(btrim(name)) > 0", name="name_not_blank"),
         # "某用户的某类衣物" 是最常见的检索形态
         Index("ix_items_user_id_category", "user_id", "category"),
+        # Phase 23：可选属性。取值集合与 Python 枚举同源，数据库兜底拒绝非法值。
+        CheckConstraint(f"season IN ({_SEASON_IN})", name="season_valid"),
+        CheckConstraint(f"thickness IN ({_THICKNESS_IN})", name="thickness_valid"),
+        CheckConstraint(f"occasion IN ({_OCCASION_IN})", name="occasion_valid"),
+        CheckConstraint(
+            f"material IS NULL OR (length(btrim(material)) > 0 "
+            f"AND length(material) <= {MAX_MATERIAL_LENGTH})",
+            name="material_valid",
+        ),
+        CheckConstraint(
+            f"brand IS NULL OR (length(btrim(brand)) > 0 "
+            f"AND length(brand) <= {MAX_BRAND_LENGTH})",
+            name="brand_valid",
+        ),
+        CheckConstraint(
+            f"size IS NULL OR (length(btrim(size)) > 0 "
+            f"AND length(size) <= {MAX_SIZE_LENGTH})",
+            name="size_valid",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
@@ -69,6 +96,13 @@ class Item(Base, TimestampMixin):
     category: Mapped[str] = mapped_column(String(32), nullable=False)
     color: Mapped[str | None] = mapped_column(String(32), nullable=True)
     image_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Phase 23：以下均为可选属性，全部可空 —— 老数据与"不想填"的用户不受影响。
+    season: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    thickness: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    material: Mapped[str | None] = mapped_column(String(MAX_MATERIAL_LENGTH), nullable=True)
+    occasion: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    brand: Mapped[str | None] = mapped_column(String(MAX_BRAND_LENGTH), nullable=True)
+    size: Mapped[str | None] = mapped_column(String(MAX_SIZE_LENGTH), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="items")
     #: 每件衣物最多一张图（Phase 4）。`uselist=False` + 子表的 `UNIQUE(item_id)`

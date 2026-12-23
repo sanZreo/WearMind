@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -79,6 +79,22 @@ class OutfitCreate(BaseModel):
         return deduped
 
 
+class InspirationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=120)
+    category: ItemCategory
+
+
+class InspirationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    worn_on: date
+    occasion: OutfitOccasion
+    note: str | None = Field(default=None, max_length=MAX_NOTE_LENGTH)
+    items: list[InspirationItem] = Field(min_length=1, max_length=MAX_ITEMS_PER_OUTFIT)
+
+    _within_range = field_validator("worn_on")(OutfitCreate._within_range.__func__)
+
+
 class OutfitSummary(BaseModel):
     id: int
     worn_on: date
@@ -87,6 +103,7 @@ class OutfitSummary(BaseModel):
     item_count: int
     preview: list[str] = Field(description="前几件衣物的名称快照，用于列表展示")
     created_at: datetime
+    source: Literal["wardrobe", "inspiration"] = "wardrobe"
 
 
 class OutfitRead(BaseModel):
@@ -97,6 +114,7 @@ class OutfitRead(BaseModel):
     items: list[OutfitItemSnapshot]
     created_at: datetime
     updated_at: datetime
+    source: Literal["wardrobe", "inspiration"] = "wardrobe"
 
 
 class OutfitListResponse(BaseModel):

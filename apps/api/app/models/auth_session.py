@@ -60,8 +60,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
-#: 设计文档 §6.3 / §7.1 钉死的六个撤销原因。
+#: 设计文档 §6.3 / §7.1 钉死的撤销原因。
 #: 两个 `*_expired` 是 v2 补的：区分"用户主动退出"与"自然过期"是排障的硬需求。
+#: Phase 19 补两个：找回密码成功、本人删除账号 —— 两者都必须能从事后日志里
+#: 与"管理员踢人"区分开。
 REVOKED_REASONS: Final = (
     "logout",
     "password_change",
@@ -69,6 +71,8 @@ REVOKED_REASONS: Final = (
     "superseded",
     "idle_expired",
     "absolute_expired",
+    "password_reset",
+    "account_deletion",
 )
 
 _REASON_IN = ", ".join(f"'{value}'" for value in REVOKED_REASONS)
@@ -89,6 +93,8 @@ class Session(Base):
             name="revocation_fields_consistent",
         ),
         Index("ix_sessions_user_id_revoked_at", "user_id", "revoked_at"),
+        # Phase 20：`maintenance` 任务按绝对到期批量清理，没有这条索引就是全表扫
+        Index("ix_sessions_absolute_expires_at", "absolute_expires_at"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)

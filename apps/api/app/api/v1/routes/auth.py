@@ -9,9 +9,9 @@
 | `GET /auth/me`、`GET /auth/sessions` | T7 | 只读 |
 | `POST /auth/logout`、`DELETE /auth/sessions/{id}`、`POST /auth/password` | **T8b** | 写操作；§9.6 要求 `Origin`（有会话时还要 `X-CSRF-Token`） |
 
-仍然**没有**的：`/auth/forgot-password`、`/auth/reset-password`、`/auth/verify-email`
-（需要邮件通道）、`/auth/delete-account`（§19）。`test_auth_api.py` 的 OpenAPI 清单
-用例会把"顺手提前实现"在 CI 里红掉。
+**Phase 19 追加**（本文件末段）：`GET /auth/capabilities`、
+`POST /auth/password-reset/request|confirm`、`POST /auth/email/verify/request|confirm`。
+删号与导出不在这里，而是 `/me`（见 `routes/me.py`）。
 
 ## 关于 `SessionDep`
 
@@ -41,10 +41,14 @@ from fastapi import APIRouter, Depends, Path, Request, Response, status
 from app.api.cookies import delete_session_cookie, set_session_cookie
 from app.api.deps import (
     LoginAttemptDep,
+    MailerDep,
     OptionalContextDep,
+    RateLimiterDep,
     SessionDep,
     UserContextDep,
     enforce_csrf_issue_limit,
+    enforce_password_reset_account_limit,
+    enforce_password_reset_ip_limit,
     enforce_register_ip_limit,
     require_authenticated_session,
     require_csrf,
@@ -53,19 +57,26 @@ from app.api.deps import (
     session_token,
 )
 from app.api.v1.schemas.auth import (
+    AcceptedOut,
+    AuthCapabilitiesOut,
     AuthResponse,
     CsrfOut,
+    EmailVerifyConfirmIn,
     LoginRequest,
     MeOut,
     PasswordChangeOut,
     PasswordChangeRequest,
+    PasswordResetConfirmIn,
+    PasswordResetOut,
+    PasswordResetRequestIn,
     RegisterRequest,
     SessionOut,
     UserOut,
 )
+from app.core.config import get_settings
 from app.core.csrf import issue_csrf_token
 from app.core.errors import AuthenticationRequired, InvalidCredentials, NotFoundError
-from app.services import auth_service, session_service
+from app.services import account_recovery_service, auth_service, session_service
 from app.services.auth_service import AuthResult
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -239,6 +250,7 @@ def me(ctx: UserContextDep, session: SessionDep, response: Response) -> MeOut:
         public_id=profile.public_id,
         display_name=profile.display_name,
         email=profile.email,
+        role=profile.role,  # type: ignore[arg-type]
     )
 
 
@@ -393,3 +405,129 @@ def change_password(
         new_password=payload.new_password,
     )
     return PasswordChangeOut(revoked_sessions=revoked)
+
+
+# ---------------------------------------------------------------------------
+# 找回密码 / 邮箱验证（Phase 19）
+#
+# 这一组**不泄露账号是否存在**：申请类端点无论邮箱有没有账号、邮件发没发出去，
+# 都返回同一个 202；确认类端点对"无效 / 过期 / 已用过 / 用途不对"共用同一个 400。
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/capabilities",
+    response_model=AuthCapabilitiesOut,
+    summary="认证能力摘要（公开，不含任何账号或配置值）",
+    description=(
+        "只回答「当前部署能不能找回密码 / 验证邮箱」。\n\n"
+        "为什么需要它：申请端点按防枚举要求**无论邮箱是否存在都返回同一个 202**，"
+        "界面从响应上分辨不出信有没有发出去。`MAIL_BACKEND=disabled` 时若仍显示"
+        "「已发送」，就是在骗用户。\n\n"
+        "响应固定 `no-store`：否则代理会把「暂未开放」缓存到通道启用之后。"
+        "不含后端类型、目录、凭据或任何账号信息。"
+    ),
+)
+def capabilities(response: Response) -> AuthCapabilitiesOut:
+    response.headers["Cache-Control"] = "no-store"
+    enabled = get_settings().mail_delivery_enabled
+    return AuthCapabilitiesOut(
+        password_reset=enabled,
+        email_verification=enabled,
+    )
+
+
+@router.post(
+    "/password-reset/request",
+    response_model=AcceptedOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="申请找回密码（统一受理，不透露账号是否存在）",
+    description=(
+        "无论邮箱是否存在、邮件是否发送成功，都返回同一个 `202 accepted`。"
+        "令牌只出现在邮件里，**绝不出现在响应或日志**。"
+        "未配置邮件通道时同样返回 202，且**不会生成任何令牌**（不写库）。"
+    ),
+    dependencies=[Depends(require_origin), Depends(enforce_password_reset_ip_limit)],
+)
+def request_password_reset(
+    payload: PasswordResetRequestIn,
+    response: Response,
+    session: SessionDep,
+    mailer: MailerDep,
+    limiter: RateLimiterDep,
+) -> AcceptedOut:
+    response.headers["Cache-Control"] = "no-store"
+    enforce_password_reset_account_limit(
+        email=payload.email, limiter=limiter, settings=get_settings()
+    )
+    account_recovery_service.request_password_reset(
+        session, email=payload.email, mailer=mailer, settings=get_settings()
+    )
+    return AcceptedOut()
+
+
+@router.post(
+    "/password-reset/confirm",
+    response_model=PasswordResetOut,
+    summary="用邮件令牌重置密码",
+    description=(
+        "令牌随机、短期、单次使用、库内只存摘要。成功后撤销该账号**全部**会话。"
+        "无效/过期/重放/用途不符统一返回 `400 invalid_token`。"
+    ),
+    dependencies=[Depends(require_origin)],
+)
+def confirm_password_reset(
+    payload: PasswordResetConfirmIn,
+    response: Response,
+    session: SessionDep,
+) -> PasswordResetOut:
+    response.headers["Cache-Control"] = "no-store"
+    revoked = account_recovery_service.confirm_password_reset(
+        session,
+        raw_token=payload.token,
+        new_password=payload.new_password,
+        settings=get_settings(),
+    )
+    return PasswordResetOut(revoked_sessions=revoked)
+
+
+@router.post(
+    "/email/verify/request",
+    response_model=AcceptedOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="给当前账号的邮箱发验证信",
+    description="需要已登录会话与 CSRF。邮件通道不可用时返回 `503 mail_unavailable`。",
+    dependencies=[
+        Depends(require_origin),
+        Depends(require_authenticated_session),
+        Depends(require_csrf),
+    ],
+)
+def request_email_verification(
+    response: Response,
+    session: SessionDep,
+    ctx: UserContextDep,
+    mailer: MailerDep,
+) -> AcceptedOut:
+    response.headers["Cache-Control"] = "no-store"
+    account_recovery_service.request_email_verification(
+        session, ctx=ctx, mailer=mailer, settings=get_settings()
+    )
+    return AcceptedOut()
+
+
+@router.post(
+    "/email/verify/confirm",
+    response_model=AcceptedOut,
+    summary="消费邮箱验证令牌",
+    description="无需登录（从邮件里的链接进入）；令牌单次使用，无效/过期统一 400。",
+    dependencies=[Depends(require_origin)],
+)
+def confirm_email_verification(
+    payload: EmailVerifyConfirmIn,
+    response: Response,
+    session: SessionDep,
+) -> AcceptedOut:
+    response.headers["Cache-Control"] = "no-store"
+    account_recovery_service.confirm_email_verification(session, raw_token=payload.token)
+    return AcceptedOut()

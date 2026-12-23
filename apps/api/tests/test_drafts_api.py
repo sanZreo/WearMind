@@ -17,10 +17,12 @@ import io
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from app.api.deps import get_llm_client_dep
+from app.api.deps import get_llm_client_dep, get_vision_llm_client
 from app.core.config import Settings
 from app.llm import LlmClient
+from app.llm.errors import LlmTimeout
 from app.llm.providers import FakeProvider, UnconfiguredProvider
+from app.llm.types import TokenUsage
 from PIL import Image
 from sqlalchemy import func, select
 
@@ -62,9 +64,13 @@ def use_provider(api_client):
             llm_max_retries=0,
         )
         client = LlmClient(settings, provider=provider)  # type: ignore[arg-type]
+        # 识别走**视觉**依赖（Phase 17 起文本/视觉分开解析）。两个都覆盖：
+        # 只覆盖文本会让识别悄悄用上真实路由，测试就不再是"脚本化适配器"了。
+        api_client.app.dependency_overrides[get_vision_llm_client] = lambda: client
         api_client.app.dependency_overrides[get_llm_client_dep] = lambda: client
 
     yield apply
+    api_client.app.dependency_overrides.pop(get_vision_llm_client, None)
     api_client.app.dependency_overrides.pop(get_llm_client_dep, None)
 
 
@@ -254,6 +260,64 @@ def test_recognition_returns_a_draft_but_creates_nothing(api_client, db_session,
     assert prefs["style"] == [] and prefs["avoid"] == []
 
 
+def test_capability_says_where_to_select_a_vision_model(api_client):
+    """默认没有任何选择时，界面需要一条可点的下一步，而不是只说"不可用"。"""
+    body = api_client.get(f"{BASE}/capability").json()
+
+    assert body["available"] is False
+    assert body["reason_code"] in {"vision_not_selected", "vision_not_configured"}
+    assert "设置" in body["reason"]
+
+
+def test_recognition_reports_source_usage_and_billing(api_client, use_provider):
+    """响应里必须能读出"谁识别的、花了多少、算谁的额度"。"""
+    use_provider(
+        ScriptedProvider(
+            vision=True,
+            vision_responses=[VALID_DRAFT],
+            model="deepseek-flash",
+            label="DeepSeek",
+            billing="personal",
+            usage=TokenUsage(prompt_tokens=640, completion_tokens=88, total_tokens=728),
+        )
+    )
+    asset_id = _upload(api_client).json()["asset_id"]
+
+    body = api_client.post(f"{BASE}/recognize", json={"asset_id": asset_id}).json()
+
+    assert body["model"]["provider_label"] == "DeepSeek"
+    assert body["model"]["model"] == "deepseek-flash"
+    assert body["model"]["billing"] == "personal"
+    assert body["model"]["prompt_tokens"] == 640
+    assert body["model"]["completion_tokens"] == 88
+
+
+def test_saving_after_recognition_attaches_the_same_image(api_client, use_provider):
+    """闭环：识别 → 用户确认保存 → 图片挂到这件衣物上（不重复创建）。"""
+    use_provider(ScriptedProvider(vision=True, vision_responses=[VALID_DRAFT]))
+    photo = _png_bytes()
+    asset_id = _upload(api_client, photo).json()["asset_id"]
+    draft = api_client.post(f"{BASE}/recognize", json={"asset_id": asset_id}).json()["draft"]
+
+    created = api_client.post(
+        ITEMS,
+        json={"name": draft["name"], "category": draft["category"], "color": draft["color"]},
+    )
+    assert created.status_code == 201, created.text
+    item_id = created.json()["id"]
+
+    uploaded = api_client.post(
+        f"{ITEMS}/{item_id}/image",
+        files={"file": ("photo.png", photo, "image/png")},
+    )
+    assert uploaded.status_code in (200, 201), uploaded.text
+
+    fetched = api_client.get(f"{ITEMS}/{item_id}").json()
+    assert fetched["image_ref"], "保存后应自动关联识别用的那张图"
+    assert api_client.get(f"{ITEMS}/{item_id}/image").status_code == 200
+    assert api_client.get(ITEMS).json()["total"] == 1, "整个流程只创建一件衣物"
+
+
 def test_fake_recognition_is_marked_in_the_response(api_client, use_provider):
     use_provider(FakeProvider())
     asset_id = _upload(api_client).json()["asset_id"]
@@ -277,6 +341,20 @@ def test_recognition_without_vision_is_unavailable_not_an_error(api_client, use_
     assert body["status"] == "unavailable"
     assert body["draft"] is None
     assert "暂不可识别" in body["message"]
+
+
+def test_recognition_timeout_is_a_failed_result_not_a_500(api_client, use_provider):
+    """超时是"这次没识别出来"，用户仍可手动填 —— 不能把录入流程打断。"""
+    use_provider(ScriptedProvider(vision=True, error=LlmTimeout("slow")))
+
+    asset_id = _upload(api_client).json()["asset_id"]
+    resp = api_client.post(f"{BASE}/recognize", json={"asset_id": asset_id})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "failed"
+    assert body["reason"] == "timeout"
+    assert body["draft"] is None
 
 
 def test_invalid_model_output_is_reported_as_failed(api_client, use_provider):

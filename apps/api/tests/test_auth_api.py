@@ -266,7 +266,7 @@ def test_register_rejects_short_password_without_echoing_it(api_client, db_sessi
     body = resp.json()
     assert body["error"]["code"] == "validation_error"
     assert body["error"]["details"]["reason"] == "too_short"
-    assert body["error"]["details"]["min_length"] == 12
+    assert body["error"]["details"]["min_length"] == 8
     assert weak not in resp.text, "422 响应不得回显口令"
 
     after = db_session.execute(select(func.count()).select_from(User)).scalar_one()
@@ -881,10 +881,10 @@ def test_openapi_exposes_only_the_endpoints_of_landed_stages(api_client):
     """端点清单是阶段边界的硬证据。
 
     已落地：T4 的 `register` / `login`、T8a 的 `csrf`、T7 的 `me` /
-    `GET sessions`、T8b 的 `logout` / `DELETE sessions/{id}` / `password`。
-    **不在**清单里的 `forgot-password` / `reset-password` / `verify-email`
-    （都需要邮件通道）与 `delete-account`（§19）—— 这条断言的作用就是让
-    "顺手提前实现"在 CI 里红掉。
+    `GET sessions`、T8b 的 `logout` / `DELETE sessions/{id}` / `password`，
+    以及 Phase 19 的 `capabilities` 与找回密码 / 邮箱验证四个端点。
+    删号与导出挂在 `/me`，不在这里。这条断言的作用是让任何"顺手新增的端点"
+    在 CI 里红掉 —— 端点清单必须是显式决定，而不是自然增长。
     """
     paths = api_client.get("/openapi.json").json()["paths"]
     auth_paths = {path: sorted(item) for path, item in paths.items() if "/auth/" in path}
@@ -898,6 +898,12 @@ def test_openapi_exposes_only_the_endpoints_of_landed_stages(api_client):
         "/api/v1/auth/password": ["post"],
         "/api/v1/auth/sessions": ["get"],
         "/api/v1/auth/sessions/{session_id}": ["delete"],
+        # Phase 19：找回密码 / 邮箱验证（Fake 邮件闭环；真实发信另行授权）
+        "/api/v1/auth/capabilities": ["get"],
+        "/api/v1/auth/password-reset/request": ["post"],
+        "/api/v1/auth/password-reset/confirm": ["post"],
+        "/api/v1/auth/email/verify/request": ["post"],
+        "/api/v1/auth/email/verify/confirm": ["post"],
     }
 
 

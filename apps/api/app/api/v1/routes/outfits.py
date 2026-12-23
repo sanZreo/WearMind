@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Path, Query, Response, status
 
 from app.api.deps import OutfitRepositoryDep, require_csrf, require_origin
 from app.api.v1.schemas.outfit import (
+    InspirationCreate,
     OutfitCreate,
     OutfitItemSnapshot,
     OutfitListResponse,
@@ -62,6 +63,7 @@ def _to_read(outfit: Outfit) -> OutfitRead:
         items=[_snapshot(item) for item in outfit.items],
         created_at=outfit.created_at,
         updated_at=outfit.updated_at,
+        source=outfit.source,
     )
 
 
@@ -75,7 +77,22 @@ def _to_summary(outfit: Outfit) -> OutfitSummary:
         item_count=len(ordered),
         preview=[item.item_name for item in ordered[:3]],
         created_at=outfit.created_at,
+        source=outfit.source,
     )
+
+
+@router.post(
+    "/inspiration",
+    response_model=OutfitRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_origin), Depends(require_csrf)],
+)
+def create_inspiration(payload: InspirationCreate, repo: OutfitRepositoryDep) -> OutfitRead:
+    outfit = repo.create_inspiration(
+        worn_on=payload.worn_on, occasion=payload.occasion.value, note=payload.note,
+        items=[(item.name, item.category.value) for item in payload.items],
+    )
+    return _to_read(outfit)
 
 
 @router.post(

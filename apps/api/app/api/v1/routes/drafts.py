@@ -90,9 +90,13 @@ def read_capability(service: DraftServiceDep) -> DraftCapabilityOut:
     return DraftCapabilityOut(
         available=capability.available,
         provider=capability.provider,
+        provider_label=capability.provider_label,
         model=capability.model,
         fake=capability.fake,
         reason=capability.reason,
+        reason_code=capability.reason_code,
+        vision_verified=capability.vision_verified,
+        billing=capability.billing,
         max_asset_bytes=settings.max_upload_bytes,
         asset_ttl_hours=settings.draft_image_ttl_hours,
     )
@@ -193,9 +197,13 @@ def recognize_draft(payload: DraftFromImageRequest, service: DraftServiceDep) ->
         model=(
             ModelUsageOut(
                 provider=outcome.model.provider,
+                provider_label=outcome.model.label,
                 model=outcome.model.model,
                 fake=outcome.model.fake,
                 latency_ms=outcome.model.latency_ms,
+                billing=outcome.model.billing,
+                prompt_tokens=outcome.model.prompt_tokens,
+                completion_tokens=outcome.model.completion_tokens,
             )
             if outcome.model is not None
             else None

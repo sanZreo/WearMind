@@ -40,6 +40,12 @@ class LlmErrorCategory(StrEnum):
     unavailable = "unavailable"
     auth_failed = "auth_failed"
     invalid_output = "invalid_output"
+    #: 模型因 `max_tokens` 被截断（finish_reason=length）。
+    #: 与 `invalid_output` 分开：它说明"Key 与连接是好的，只是预算不够"。
+    truncated = "truncated"
+    #: 模型正常结束但没有任何文本（content 为空）。
+    #: 与 `invalid_output` 分开：不是格式不对，是"什么都没答"。
+    empty_output = "empty_output"
     budget_exceeded = "budget_exceeded"
 
 
@@ -120,6 +126,25 @@ class LlmInvalidOutput(LlmError):
     """模型返回了内容，但不是一个可用的结构化结果（非 JSON / 不符合 Schema）。"""
 
     category = LlmErrorCategory.invalid_output
+
+
+class LlmTruncated(LlmError):
+    """模型输出被 `max_tokens` 截断（`finish_reason=length`）。
+
+    不可重试：同样的预算再来一次还是同样的长度。用于把"预算不够"与
+    "Key 不对/端点不通"区分开，避免一次连接测试被误判成凭据失败。
+    """
+
+    category = LlmErrorCategory.truncated
+
+
+class LlmEmptyOutput(LlmError):
+    """模型正常结束但 `content` 为空（思考 token 可能占满了预算，或供应商空回）。
+
+    不可重试：重发同样的请求不保证有内容，先把事实如实交出去。
+    """
+
+    category = LlmErrorCategory.empty_output
 
 
 class LlmBudgetExceeded(LlmError):

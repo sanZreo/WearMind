@@ -72,6 +72,43 @@ def _create(api_client, item_ids, *, worn_on=None, occasion="work", note=None):
 # ---------------------------------------------------------------------------
 
 
+def test_inspiration_is_saved_as_owned_snapshot_not_wardrobe_item(api_client, db_session, dev_user):
+    from app.models import Item
+
+    before = len(list(db_session.execute(select(Item).where(Item.user_id == dev_user.id)).scalars()))
+    payload = {
+        "worn_on": date.today().isoformat(),
+        "occasion": "casual",
+        "note": "雨天灵感",
+        "items": [
+            {"name": "蓝色风衣", "category": "outerwear"},
+            {"name": "防水短靴", "category": "shoes"},
+        ],
+    }
+    response = api_client.post(f"{BASE}/inspiration", json=payload)
+    assert response.status_code == 201
+    record = response.json()
+    assert record["source"] == "inspiration"
+    assert [item["name"] for item in record["items"]] == ["蓝色风衣", "防水短靴"]
+    assert all(item["item_id"] is None for item in record["items"])
+    assert api_client.get(f"{BASE}/{record['id']}").json()["source"] == "inspiration"
+    assert any(item["id"] == record["id"] and item["source"] == "inspiration"
+               for item in api_client.get(BASE).json()["items"])
+    after = len(list(db_session.execute(select(Item).where(Item.user_id == dev_user.id)).scalars()))
+    assert after == before
+    assert api_client.delete(f"{BASE}/{record['id']}").status_code == 204
+
+
+def test_inspiration_rejects_invalid_items_and_extra_fields(api_client):
+    payload = {
+        "worn_on": date.today().isoformat(), "occasion": "casual",
+        "items": [{"name": "  ", "category": "top"}],
+    }
+    assert api_client.post(f"{BASE}/inspiration", json=payload).status_code == 422
+    payload["items"] = [{"name": "外套", "category": "outerwear", "item_id": 1}]
+    assert api_client.post(f"{BASE}/inspiration", json=payload).status_code == 422
+
+
 def test_create_returns_snapshot_in_selection_order(api_client, items):
     resp = _create(api_client, [items[1].id, items[0].id], note="  面试  ")
     assert resp.status_code == 201

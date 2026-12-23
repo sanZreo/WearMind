@@ -41,13 +41,23 @@ import sys
 import threading
 import time
 from datetime import UTC
+from pathlib import Path
 from types import FrameType
 
+from app.core.config import Settings
+from app.core.logging import setup_logging
+from app.services.export_storage import ExportStorage
 from app.services.image_storage import LocalImageStorage
 
 from wearmind_worker.cleanup import SessionFactory
-from wearmind_worker.config import ConfigError, load_settings, safe_upload_root
+from wearmind_worker.config import (
+    ConfigError,
+    load_settings,
+    safe_export_root,
+    safe_upload_root,
+)
 from wearmind_worker.db import AdvisoryLock, build_engine, build_session_factory
+from wearmind_worker.health import volume_usage
 from wearmind_worker.runner import DEFAULT_TASKS, RunReport, execute_run, run_forever
 from wearmind_worker.runs import health_snapshot, recent_runs
 
@@ -62,13 +72,18 @@ EXIT_CONFIG = 2
 EXIT_UNHEALTHY = 3
 
 
-def _setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s [worker] %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%SZ",
-        stream=sys.stderr,
-    )
+def _setup_logging(fmt: str = "text") -> None:
+    """与 API 共用同一套日志设施：`LOG_FORMAT`、`RedactionFilter`、脱敏 formatter。
+
+    为什么要复用而不是继续 `basicConfig`：脱敏在 **formatter 层**（先 `format()`
+    再 `redact_text()`）才覆盖得到异常堆栈，而 `basicConfig` 装的是裸 formatter ——
+    于是同一条规则在 API 上生效、在 Worker 上失效。这不是理论问题：Worker 里
+    `logger.warning("... %s", exc)` 一旦带上驱动消息，就会绕过全部规则。
+
+    代价是格式仍以 API 的 `TEXT_FORMAT` 为准（含 `request_id` 占位 `-`）——
+    Worker 没有请求上下文，但字段一致反而让日志平台只维护一套解析规则。
+    """
+    setup_logging(level="INFO", fmt=fmt)
     # 时间戳一律 UTC：与库里的时间、与 `worker_runs.started_at` 同一基准，
     # 否则"22:10 跑的那轮"在服务器本地时区里会对不上任何一条记录。
     logging.Formatter.converter = time.gmtime
@@ -145,7 +160,7 @@ def _print_report(report: RunReport, *, dry_run: bool) -> None:
         )
 
 
-def _status(sessions: SessionFactory, limit: int, *, check: bool = False) -> int:
+def _status(sessions: SessionFactory, settings: Settings, limit: int, *, check: bool = False) -> int:
     rows = recent_runs(sessions, limit=max(1, limit))
     if not rows and not check:
         print("no runs recorded yet", file=sys.stderr)
@@ -162,22 +177,33 @@ def _status(sessions: SessionFactory, limit: int, *, check: bool = False) -> int
         )
     if not check:
         return EXIT_OK
-    return _check(sessions)
+    return _check(sessions, settings)
 
 
-def _check(sessions: SessionFactory) -> int:
-    """健康检查：`dead` 墓碑为 0 且没有 `failed` 的最近一次运行才算健康。
+def _check(sessions: SessionFactory, settings: Settings) -> int:
+    """健康检查：`dead` 墓碑为 0、没有 `failed` 的最近一次运行、且卷未接近写满。
 
     为什么把 `dead` 当不健康：那些文件**再也删不掉了**（重试次数已用完），
     它们会一直占着磁盘，且不会自己恢复。监控要么据此告警，要么就永远不知道。
+
+    为什么把磁盘也算进来：墓碑为 0 也可能只是"还没删到"，而磁盘满会让下一轮
+    连**记录**都写不进去。两项独立判据，任一命中都值得看一眼。
+
+    磁盘项只对**存在**的路径生效（见 `volume_usage`）：在容器外跑 `status` 时
+    `/data/uploads` 不存在，此时不应把"看不到"误报成"满了"。
     """
     snapshot = health_snapshot(sessions)
     failed = [row for row in snapshot["latest"] if row["status"] == "failed"]
-    healthy = snapshot["dead"] == 0 and not failed
+    disks = volume_usage(
+        {"uploads": Path(settings.upload_dir), "exports": Path(settings.export_dir)}
+    )
+    over = {name: pct for name, pct in disks.items() if pct >= settings.worker_disk_warn_percent}
+    healthy = snapshot["dead"] == 0 and not failed and not over
 
+    disk_text = " ".join(f"disk_{name}={pct:.1f}%" for name, pct in sorted(disks.items()))
     print(
         f"check status={'ok' if healthy else 'unhealthy'} dead={snapshot['dead']} "
-        f"pending={snapshot['pending']} failed_tasks={len(failed)}",
+        f"pending={snapshot['pending']} failed_tasks={len(failed)} {disk_text or 'disk=-'}",
         file=sys.stderr,
     )
     for row in failed:
@@ -188,16 +214,25 @@ def _check(sessions: SessionFactory) -> int:
             f"error_class={row['error_class'] or '-'}",
             file=sys.stderr,
         )
+    if over:
+        detail = " ".join(f"{name}={pct:.1f}%" for name, pct in sorted(over.items()))
+        print(
+            f"check disk=unhealthy warn_percent={settings.worker_disk_warn_percent} {detail}",
+            file=sys.stderr,
+        )
     return EXIT_OK if healthy else EXIT_UNHEALTHY
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    # 先用 text 兜底：`load_settings()` 失败时也要有一条**可读**的记录。
+    # 配置就绪后再按 LOG_FORMAT 切换（见下方），所以这里不是最终格式。
     _setup_logging()
 
     try:
         settings = load_settings()
         storage_root = safe_upload_root(settings)
+        export_root = safe_export_root(settings)
         tasks = _parse_tasks(getattr(args, "tasks", None))
         interval = getattr(args, "interval", None)
         if interval is not None and interval < 10:
@@ -207,21 +242,27 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("config error: %s", exc)
         return EXIT_CONFIG
 
+    # 配置就绪：按 LOG_FORMAT 决定 text / json。两者都带脱敏 formatter，
+    # 所以容器里 `LOG_FORMAT=json` 对 Worker 终于也生效了（此前只作用于 API）。
+    _setup_logging(settings.log_format.value)
+
     engine = build_engine(settings)
     sessions = build_session_factory(engine)
     stop = threading.Event()
     _install_stop_handlers(stop)
     storage = LocalImageStorage(storage_root)
+    export_storage = ExportStorage(export_root)
 
     try:
         if args.command == "status":
-            return _status(sessions, args.limit, check=args.check)
+            return _status(sessions, settings, args.limit, check=args.check)
 
         if args.dry_run:
             report = execute_run(
                 settings=settings,
                 sessions=sessions,
                 storage=storage,
+                export_storage=export_storage,
                 tasks=tasks,
                 dry_run=True,
                 stop=stop,
@@ -241,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                     settings=settings,
                     sessions=sessions,
                     storage=storage,
+                    export_storage=export_storage,
                     tasks=tasks,
                     stop=stop,
                     interval_s=interval,
@@ -251,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 settings=settings,
                 sessions=sessions,
                 storage=storage,
+                export_storage=export_storage,
                 tasks=tasks,
                 stop=stop,
                 lock_guard=lock.check,

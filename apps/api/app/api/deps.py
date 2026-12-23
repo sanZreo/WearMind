@@ -24,8 +24,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import Depends, Request, Response
@@ -41,6 +43,7 @@ from app.core import audit
 from app.core.config import get_settings
 from app.core.csrf import verify_csrf_token
 from app.core.errors import (
+    AdminRequired,
     AuthenticationRequired,
     CsrfTokenExpired,
     CsrfTokenInvalid,
@@ -52,18 +55,22 @@ from app.core.errors import (
 from app.core.proxy import parse_networks, resolve_client_ip
 from app.core.user_context import UserContext
 from app.db.session import get_session_factory
-from app.llm import LlmClient, get_llm_client
+from app.llm import LlmClient
 from app.repositories.draft_image_repository import DraftImageRepository
 from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.item_repository import ItemRepository
 from app.repositories.outfit_repository import OutfitRepository
 from app.repositories.preference_repository import PreferenceRepository
 from app.repositories.receipt_repository import ReceiptRepository
-from app.services import session_service
-from app.services.draft_service import DraftService
+from app.repositories.shopping_favorite_repository import ShoppingFavoriteRepository
+from app.repositories.shopping_preference_repository import ShoppingPreferenceRepository
+from app.services import model_routing, session_service
+from app.services.draft_service import DraftService, VisionSelection
+from app.services.export_storage import ExportStorage
 from app.services.feedback_service import FeedbackService
 from app.services.identity import resolve_user_context
 from app.services.image_storage import LocalImageStorage
+from app.services.mailer import Mailer, build_mailer
 from app.services.rate_limit import (
     KeyKind,
     MemoryRateLimiter,
@@ -73,6 +80,7 @@ from app.services.rate_limit import (
 from app.services.rate_limit import enforce as enforce_decision
 from app.services.recommendation_service import RecommendationService
 from app.services.workflow import WorkflowRunner
+from app.shopping import ShoppingProvider, build_provider
 
 
 def get_db_session() -> Iterator[Session]:
@@ -418,6 +426,93 @@ def require_authenticated_session(ctx: UserContextDep) -> None:
         raise AuthenticationRequired()
 
 
+# ---------------------------------------------------------------------------
+# 管理面授权（Phase 16）
+# ---------------------------------------------------------------------------
+
+
+def require_admin(ctx: UserContextDep) -> None:
+    """要求当前身份是管理员。**每个管理端点都单独挂它**。
+
+    ## 为什么不是一个 `AdminContextDep` 包住身份解析
+
+    包一层会让"忘了挂"变成"整个路由组都放行了"或"整个路由组都要管理员"两种极端，
+    而两者都不会在编译期报错。逐个端点声明 `dependencies=[...]` 时，漏挂的那个
+    端点会在越权测试里立刻红 —— 这也是本节检视成本最低的写法。
+
+    ## 与 401 的分工
+
+    `UserContextDep` 已经先把"没有可信身份"变成 401（并清失效 Cookie）。
+    能走到本函数的请求**一定**已经通过身份解析，所以这里只会给 403。
+    反过来（普通用户先拿到 403、未登录拿到 401）也是刻意的：403 出现在
+    未登录响应里，前端会把"该去登录"误判成"权限不足"。
+
+    ## 判据只有一处
+
+    `ctx.is_admin` 直接读 `users.role`（每次请求从库里读，见 `identity`）。
+    这里不接受任何请求头、查询参数或请求体里的角色声明 —— 客户端连"声称自己是
+    管理员"的入口都没有。
+    """
+    if not ctx.is_admin:
+        # 成因只进日志：对外 403 的文案不区分"你是普通用户"与"你的权限刚被撤"，
+        # 两者对客户端是同一件事（这个动作你不能做）。
+        audit.log_event("admin.access.denied", level=logging.WARNING, reason="not_admin")
+        raise AdminRequired()
+
+
+def enforce_admin_write_limit(ctx: UserContextDep, limiter: RateLimiterDep) -> None:
+    """管理写操作的配额：每管理员每分钟 20 次（`ADMIN_WRITE_POLICY`）。
+
+    按**操作者**计：管理动作是人工触发的低频操作，超出这个量级基本只有两种可能 ——
+    脚本在跑，或者会话被人拿走了。按目标用户计会让"批量操作"绕过限制。
+
+    排在 `require_admin` **之后**：先确定"这个人能不能做管理动作"，再谈"他做得多快"。
+    顺序反了会让普通用户通过 429/403 的差别推断出配额参数。
+    """
+    enforce_decision(limiter.allow(rate_limit_key(KeyKind.admin_write, user_id=ctx.user_id)))
+
+
+def enforce_export_limit(ctx: UserContextDep, limiter: RateLimiterDep) -> None:
+    """导出的配额：每用户每小时 `EXPORT_RATE_PER_HOUR` 次。
+
+    导出是同步生成文件的操作，一次可能几 MB；不设上限等于给"反复点导出"
+    一个把工作进程写满磁盘的办法。
+    """
+    settings = get_settings()
+    enforce_decision(
+        limiter.hit(
+            rate_limit_key(KeyKind.export_user, user_id=ctx.user_id),
+            limit=settings.export_rate_per_hour,
+            window=timedelta(hours=1),
+        )
+    )
+
+
+def enforce_account_delete_limit(ctx: UserContextDep, limiter: RateLimiterDep) -> None:
+    """删号请求的配额：每用户每小时 5 次。
+
+    这个端点带密码确认，必须有上限 —— 否则一个被劫持的会话可以把这里
+    当成"在线撞库"的入口（每次都能试一个密码）。
+    """
+    enforce_decision(limiter.allow(rate_limit_key(KeyKind.account_delete, user_id=ctx.user_id)))
+
+
+def enforce_model_test_limit(ctx: UserContextDep, limiter: RateLimiterDep) -> None:
+    """"测试连接"的配额：每用户每小时 `MODEL_KEY_TESTS_PER_HOUR` 次。
+
+    按**操作者**计，且排在身份校验之后：这个动作会真的用一次真实 Key 发请求，
+    既可能产生费用，也可能被当成对外探测工具。上限走配置而不是写死，
+    因为不同供应商的免费额度差别很大。
+    """
+    settings = get_settings()
+    decision = limiter.hit(
+        rate_limit_key(KeyKind.model_test, user_id=ctx.user_id),
+        limit=settings.model_key_tests_per_hour,
+        window=timedelta(hours=1),
+    )
+    enforce_decision(decision)
+
+
 def get_item_repository(session: SessionDep, ctx: UserContextDep) -> ItemRepository:
     """构造一个已绑定当前用户的衣物仓储。"""
     return ItemRepository(session, ctx)
@@ -458,21 +553,80 @@ def get_image_storage() -> LocalImageStorage:
 ImageStorageDep = Annotated[LocalImageStorage, Depends(get_image_storage)]
 
 
+def get_export_storage() -> ExportStorage:
+    """导出文件的私有存储。与图片存储**不同根**，每次依赖解析新建轻量对象。
+
+    理由同 `get_image_storage`：测试要能通过环境变量切换目录。
+    """
+    return ExportStorage(get_settings().export_root)
+
+
+ExportStorageDep = Annotated[ExportStorage, Depends(get_export_storage)]
+
+
+def get_mailer() -> Mailer:
+    """当前配置对应的邮件通道。未配置时是 `DisabledMailer`（明确失败，不假装发送）。"""
+    return build_mailer(get_settings())
+
+
+MailerDep = Annotated[Mailer, Depends(get_mailer)]
+
+
+def enforce_password_reset_ip_limit(request: Request, limiter: RateLimiterDep) -> None:
+    """找回密码申请：每 IP 每小时 `PASSWORD_RESET_REQUESTS_PER_HOUR` 次。"""
+    settings = get_settings()
+    enforce_decision(
+        limiter.hit(
+            rate_limit_key(KeyKind.password_reset_ip, ip=client_ip(request)),
+            limit=settings.password_reset_requests_per_hour,
+            window=timedelta(hours=1),
+        )
+    )
+
+
+def enforce_password_reset_account_limit(
+    *, email: str, limiter: RateLimiter, settings
+) -> None:
+    """每个邮箱每小时同样上限（防"换 IP 继续试同一个账号"）。
+
+    由路由在解析完请求体后调用：它需要 body 里的 email，不能作为
+    FastAPI 依赖在 body 解析之前执行。
+    """
+    enforce_decision(
+        limiter.hit(
+            rate_limit_key(KeyKind.password_reset_account, email=email),
+            limit=settings.password_reset_requests_per_hour,
+            window=timedelta(hours=1),
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # 推荐（Phase 8）
 # ---------------------------------------------------------------------------
 
 
-def get_llm_client_dep() -> LlmClient:
-    """模型调用门面。
+def get_text_llm_client(session: SessionDep, ctx: UserContextDep) -> LlmClient:
+    """**当前用户**的文本模型客户端（Phase 17 补充 BYOK）。
 
-    单独抽一个依赖而不是在服务里直接 `get_llm_client()`：测试要能在**不碰配置、
-    不碰网络**的前提下换成脚本化适配器，而 `app.state` 上的单例做不到这一点。
+    每次请求按用户的选择解析：个人配置 → 个人 Key；公共模型 → 服务端配置；
+    都没有 → 一个"未配置"客户端（业务侧据此降级到规则结果，不报 500）。
+
+    单独抽成依赖而不是在服务里直接 `get_llm_client()`：测试要能在**不碰配置、
+    不碰网络**的前提下换成脚本化适配器。
     """
-    return get_llm_client()
+    return model_routing.client_for(session, ctx, purpose="text")
 
 
-LlmClientDep = Annotated[LlmClient, Depends(get_llm_client_dep)]
+def get_vision_llm_client(session: SessionDep, ctx: UserContextDep) -> LlmClient:
+    """**当前用户**的视觉模型客户端。与文本分开选，互不代偿。"""
+    return model_routing.client_for(session, ctx, purpose="vision")
+
+
+#: 兼容旧名：历史测试与路由用它覆盖"文本"这一个。
+get_llm_client_dep = get_text_llm_client
+LlmClientDep = Annotated[LlmClient, Depends(get_text_llm_client)]
+VisionLlmClientDep = Annotated[LlmClient, Depends(get_vision_llm_client)]
 
 
 def get_recommendation_service(
@@ -515,19 +669,39 @@ DraftImageRepositoryDep = Annotated[DraftImageRepository, Depends(get_draft_imag
 
 
 def get_draft_service(
+    session: SessionDep,
+    ctx: UserContextDep,
     drafts: DraftImageRepositoryDep,
     storage: ImageStorageDep,
-    llm: LlmClientDep,
+    llm: VisionLlmClientDep,
 ) -> DraftService:
     """把"临时资产 + 视觉模型"装配成识别服务。
 
     图片字节只在服务内部从资产读，路由拿不到路径 —— 不存在"客户端指定文件"的入口。
+
+    额外带上"视觉那一栏选了什么"：它**不参与**能不能调的判断（那由解析出的
+    客户端决定），只用于把"暂不可识别"拆成"你还没选 / 选的那条停用了 /
+    服务端没配"，让界面能给出正确的下一步。
     """
+    settings = get_settings()
+    summary = model_routing.describe(session, ctx, settings)["vision"]
+    vision = VisionSelection(
+        source=str(summary.get("source") or "none"),
+        label=summary.get("label") if isinstance(summary.get("label"), str) else None,
+        model=summary.get("model") if isinstance(summary.get("model"), str) else None,
+        enabled=bool(summary.get("enabled")),
+        vision_verified=(
+            summary.get("vision_verified")
+            if isinstance(summary.get("vision_verified"), bool)
+            else None
+        ),
+    )
     return DraftService(
         drafts=drafts,
         storage=storage,
         llm=llm,
-        settings=get_settings(),
+        settings=settings,
+        vision=vision,
     )
 
 
@@ -580,3 +754,45 @@ def get_feedback_service(
 
 
 FeedbackServiceDep = Annotated[FeedbackService, Depends(get_feedback_service)]
+
+
+# ---------------------------------------------------------------------------
+# 购物平台好物推荐（Phase 21）
+# ---------------------------------------------------------------------------
+
+
+def get_shopping_provider() -> ShoppingProvider:
+    """当前配置对应的购物 Provider。
+
+    每次请求按配置构造一次（内置目录只有几十条，解析成本可忽略）；不做进程级
+    单例：测试要能通过 `SHOPPING_CATALOG_PATH` 切换目录，缓存过的实例会继续读旧数据。
+    接入真实平台后，这里换成对应适配器即可，路由与服务不动。
+    """
+    return build_provider(get_settings())
+
+
+ShoppingProviderDep = Annotated[ShoppingProvider, Depends(get_shopping_provider)]
+
+
+def get_shopping_preference_repository(
+    session: SessionDep, ctx: UserContextDep
+) -> ShoppingPreferenceRepository:
+    """构造一个已绑定当前用户的购物偏好仓储。"""
+    return ShoppingPreferenceRepository(session, ctx)
+
+
+ShoppingPreferenceRepositoryDep = Annotated[
+    ShoppingPreferenceRepository, Depends(get_shopping_preference_repository)
+]
+
+
+def get_shopping_favorite_repository(
+    session: SessionDep, ctx: UserContextDep
+) -> ShoppingFavoriteRepository:
+    """构造一个已绑定当前用户的购物收藏仓储。"""
+    return ShoppingFavoriteRepository(session, ctx)
+
+
+ShoppingFavoriteRepositoryDep = Annotated[
+    ShoppingFavoriteRepository, Depends(get_shopping_favorite_repository)
+]

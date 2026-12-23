@@ -49,7 +49,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
 from app.core import audit
-from app.core.errors import EmailTaken, InvalidCredentials
+from app.core.errors import EmailTaken, InvalidCredentials, RegistrationClosed
 from app.core.security import (
     dummy_verify,
     hash_password,
@@ -59,6 +59,7 @@ from app.core.security import (
     verify_password,
 )
 from app.models import AuthIdentity, User
+from app.services import settings_service
 from app.services.session_service import (
     IssuedSession,
     issue,
@@ -109,10 +110,18 @@ def register(
     唯一性**不在这里预先查**（那是 TOCTOU）：直接插入，让
     `uq_auth_identities_provider_subject` 把并发者串行化，再按约束名转 409。
     """
+    # Phase 16：注册开关的判定点在这里，**早于**邮箱规范化、形状校验与 Argon2。
+    # 关闭时这条路径不碰任何哈希，也不查库 —— 因此"关闭"既省资源，也不会因为
+    # 耗时差异泄露"这个邮箱是否已注册"。
+    #
+    # 检查的是**服务端**开关（`system_settings`），不是前端入口是否可见：
+    # 直接 POST 到本接口同样会被拒，这正是路线图要求的那条。
+    if not settings_service.is_registration_open(db):
+        raise RegistrationClosed()
+
     normalized = normalize_email(email)
     validate_email_shape(normalized)
     validate_password(password)
-
     # 哈希放在插入之前：与"该邮箱是否已存在"无关，因此不会因为重复注册而少算一次
     # Argon2 —— 注册路径的耗时不随"邮箱是否已注册"变化。
     secret_hash = hash_password(password)
@@ -200,6 +209,13 @@ def login(
         _log_login_failure("no_identity", normalized)
         raise _invalid_credentials()
 
+    # Phase 16：停用账号不能登录。**与"密码错"完全同形**（同一个 401、同样已经
+    # 做过一次 Argon2、同样不建会话）。若这里返回 403 或换一句文案，就等于对外
+    # 提供了一个"这个邮箱存在且被停用了"的探测接口。
+    if not user.is_active:
+        _log_login_failure("disabled", normalized)
+        raise _invalid_credentials()
+
     public_id = user.public_id
     resolved_display_name = user.display_name
 
@@ -228,6 +244,9 @@ class UserProfile:
     #: 邮箱（`auth_identities.subject`）。开发身份没有身份行，因此为 `None` ——
     #: 这比编一个假邮箱好，也顺带说明"这个账号不是通过注册流程创建的"。
     email: str | None
+    #: 角色（Phase 16）。与 `UserContext.role` 同源（都读 `users.role`），
+    #: 前端用它决定是否显示 `/admin` 入口；授权不依赖它。
+    role: str = "user"
 
 
 def get_profile(db: DbSession, *, user_id: int) -> UserProfile | None:
@@ -257,6 +276,7 @@ def get_profile(db: DbSession, *, user_id: int) -> UserProfile | None:
         public_id=user.public_id,
         display_name=user.display_name,
         email=email,
+        role=user.role,
     )
 
 

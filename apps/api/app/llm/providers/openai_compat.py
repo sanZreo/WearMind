@@ -14,6 +14,9 @@
 - `base_url` / `api_key` / `model` 全部来自服务端配置，**构造参数**注入，
   适配器不读环境变量，也没有任何"由调用方指定地址"的入口；
 - 只允许 http/https，且拒绝带 userinfo 的 URL（`http://user:pass@host`）；
+- **不跟随重定向**（`follow_redirects=False`）：3xx 一律按拒绝处理，
+  Authorization 只发到配置里的那一个地址，一次都不会转发；
+- `trust_env=False`：代理类环境变量不影响出站目标；
 - 响应体上限在**读取过程中**生效（`iter_bytes` 累加），不是先读进内存再量；
 - 401/403 的原始 body 不进入异常消息 —— 某些网关会在错误体里回显请求头。
 
@@ -45,10 +48,12 @@ import httpx2
 
 from app.llm.errors import (
     LlmAuthError,
+    LlmEmptyOutput,
     LlmInvalidOutput,
     LlmRateLimited,
     LlmRejected,
     LlmTimeout,
+    LlmTruncated,
     LlmUnavailable,
 )
 from app.llm.types import (
@@ -84,7 +89,15 @@ def _validate_base_url(base_url: str) -> str:
 
 
 class OpenAiCompatibleProvider:
-    __slots__ = ("_api_key", "_base_url", "_client", "_info", "_max_response_bytes", "_owns_client")
+    __slots__ = (
+        "_api_key",
+        "_base_url",
+        "_client",
+        "_info",
+        "_max_response_bytes",
+        "_owns_client",
+        "_thinking_disabled",
+    )
 
     def __init__(
         self,
@@ -94,6 +107,9 @@ class OpenAiCompatibleProvider:
         model: str,
         max_response_bytes: int,
         vision: bool = False,
+        thinking_disabled: bool = False,
+        provider_label: str | None = None,
+        billing: str = "none",
         client: httpx2.Client | None = None,
     ) -> None:
         self._base_url = _validate_base_url(base_url)
@@ -103,6 +119,10 @@ class OpenAiCompatibleProvider:
             raise ValueError("在线模型缺少模型名")
         self._api_key = api_key
         self._max_response_bytes = max_response_bytes
+        # DeepSeek 扩展：`{"thinking":{"type":"disabled"}}` 关闭思考模式。
+        # **默认 False**：其它 OpenAI 兼容供应商不认识这个字段，多带一个键
+        # 可能直接 400。只有调用方明确知道目标是 DeepSeek 时才置 True。
+        self._thinking_disabled = thinking_disabled
         capabilities = {Capability.text, Capability.structured_output}
         if vision:
             # **只在运维显式声明时才加上 vision。** OpenAI 兼容协议只规定形状，
@@ -114,9 +134,15 @@ class OpenAiCompatibleProvider:
             # 只声明真的实现了的能力：工具调用没有代码路径，就不出现在这里。
             capabilities=frozenset(capabilities),
             fake=False,
+            label=provider_label,
+            billing=billing,
         )
         self._owns_client = client is None
-        self._client = client or httpx2.Client()
+        # follow_redirects=False：30x 直接按"拒绝"返回，**绝不**把 Authorization
+        # 转发到 Location 指向的第二个地址 —— 一次重定向就能把 Key 送出站。
+        # trust_env=False：环境里的 HTTP(S)_PROXY 等变量不得把这个请求
+        # （连同 Key）引去客户端配置之外的地方。
+        self._client = client or httpx2.Client(follow_redirects=False, trust_env=False)
 
     @property
     def info(self) -> ModelInfo:
@@ -147,13 +173,15 @@ class OpenAiCompatibleProvider:
             messages.append({"role": "system", "content": request.system})
         messages.append({"role": "user", "content": content})
         return self._post(
-            {
-                "model": self._info.model,
-                "messages": messages,
-                "max_tokens": request.max_output_tokens,
-                "temperature": 0.0,
-                "stream": False,
-            },
+            self._with_thinking_policy(
+                {
+                    "model": self._info.model,
+                    "messages": messages,
+                    "max_tokens": request.max_output_tokens,
+                    "temperature": 0.0,
+                    "stream": False,
+                }
+            ),
             budget,
         )
 
@@ -194,18 +222,29 @@ class OpenAiCompatibleProvider:
         return self._parse_body(body)
 
     # ------------------------------------------------------------------
+    def _with_thinking_policy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """只在调用方明确开启时附加 DeepSeek 的关闭思考参数。
+
+        通用 OpenAI 兼容请求**不**包含这个键：不是所有供应商都接受未知字段。
+        """
+        if self._thinking_disabled:
+            payload["thinking"] = {"type": "disabled"}
+        return payload
+
     def _build_payload(self, request: TextRequest) -> dict[str, Any]:
         messages: list[dict[str, str]] = []
         if request.system:
             messages.append({"role": "system", "content": request.system})
         messages.append({"role": "user", "content": request.prompt})
-        return {
-            "model": self._info.model,
-            "messages": messages,
-            "max_tokens": request.max_output_tokens,
-            "temperature": request.temperature,
-            "stream": False,
-        }
+        return self._with_thinking_policy(
+            {
+                "model": self._info.model,
+                "messages": messages,
+                "max_tokens": request.max_output_tokens,
+                "temperature": request.temperature,
+                "stream": False,
+            }
+        )
 
     def _read_limited(self, response: httpx2.Response, budget: TimeBudget) -> bytes:
         """边读边计数、边读边看**总预算**。
@@ -263,8 +302,16 @@ class OpenAiCompatibleProvider:
         if not isinstance(message, dict):
             raise LlmInvalidOutput("model response has no message")
         content = message.get("content")
+        finish_reason = first.get("finish_reason")
+        if finish_reason == "length":
+            # 预算不够是"截断"，不是"凭据失败"：两者要能一眼分开。
+            raise LlmTruncated("model response was truncated at the max_tokens limit")
+        if content is None:
+            raise LlmEmptyOutput("model response contained no text")
         if not isinstance(content, str):
             raise LlmInvalidOutput("model response has no text content")
+        if not content.strip():
+            raise LlmEmptyOutput("model response contained only whitespace")
 
         model = data.get("model")
         return ProviderResponse(

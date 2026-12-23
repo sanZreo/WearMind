@@ -30,6 +30,22 @@ EXPECTED_TABLES = {
     "recommendation_feedback",
     "cleanup_tombstones",
     "worker_runs",
+    # Phase 16：管理后台
+    "system_settings",
+    "admin_audit_log",
+    # Phase 17 补充：个人模型（BYOK）
+    "model_providers",
+    "model_catalog",
+    "user_model_configs",
+    "user_model_selection",
+    # Phase 19：个人数据管理
+    "data_export_jobs",
+    "account_deletion_jobs",
+    "auth_tokens",
+    # Phase 21：购物平台好物推荐
+    "shopping_preferences",
+    # Phase 24：购物好物收藏
+    "shopping_favorites",
 }
 
 
@@ -312,9 +328,18 @@ def test_outfits_columns_and_worn_on_type():
         "worn_on",
         "occasion",
         "note",
+        "source",
         "created_at",
         "updated_at",
     }
+    # `source` 区分"从衣柜生成"与"灵感快照"（迁移 da2b37f95c04）。
+    # 默认 wardrobe：老数据与旧调用方都不需要知道这个字段存在。
+    assert "wardrobe" in str(table.c.source.server_default.arg)
+    # 命名约定在**构造时**就加了前缀，所以这里用完整名（与上面的 preference_tags 一致）
+    source_check = next(
+        c for c in table.constraints if c.name == "ck_outfits_source_valid"
+    )
+    assert "'inspiration'" in str(source_check.sqltext)
     # 穿搭日期是 DATE，不是时间戳 —— 与 created_at 明确区分
     assert isinstance(table.c.worn_on.type, Date)
     assert table.c.worn_on.nullable is False
@@ -353,8 +378,67 @@ def test_outfit_items_snapshot_is_complete_and_item_link_is_nullable():
     assert outfit_fk.ondelete == "CASCADE"
 
 
+def test_shopping_preferences_columns_and_constraints():
+    """Phase 21：购物偏好一行一用户，金额为整数分，风格/平台可空。"""
+    table = Base.metadata.tables["shopping_preferences"]
+
+    assert {c.name for c in table.columns} == {
+        "user_id",
+        "min_price_cents",
+        "max_price_cents",
+        "style",
+        "platform",
+        "created_at",
+        "updated_at",
+    }
+    assert [c.name for c in table.primary_key.columns] == ["user_id"]
+    assert table.c.min_price_cents.nullable is True
+    assert table.c.max_price_cents.nullable is True
+    assert table.c.style.nullable is True
+    assert table.c.platform.nullable is True
+
+    (fk,) = table.c.user_id.foreign_keys
+    assert fk.target_fullname == "users.id"
+    assert fk.ondelete == "CASCADE"
+
+    assert "min_price_cents <= max_price_cents" in _check_sqltext(
+        table, "ck_shopping_preferences_price_range_valid"
+    )
+    assert "length(style) <= 32" in _check_sqltext(
+        table, "ck_shopping_preferences_style_length"
+    )
+    assert "length(platform) <= 24" in _check_sqltext(
+        table, "ck_shopping_preferences_platform_length"
+    )
+    assert "min_price_cents >= 0" in _check_sqltext(
+        table, "ck_shopping_preferences_min_price_non_negative"
+    )
+    assert "max_price_cents >= 0" in _check_sqltext(
+        table, "ck_shopping_preferences_max_price_non_negative"
+    )
+
+
 def test_outfit_items_unique_pairs():
     table = Base.metadata.tables["outfit_items"]
     uniques = _unique_column_sets(table)
     assert frozenset({"outfit_id", "position"}) in uniques
     assert frozenset({"outfit_id", "item_id"}) in uniques
+
+
+def test_admin_audit_action_check_includes_password_reset():
+    """Phase 22：CLI 重置口令的审计动作必须在枚举与 CHECK 里同时存在。"""
+    from app.models.enums import AdminAction
+
+    assert "user.reset_password" in AdminAction.values()
+    table = Base.metadata.tables["admin_audit_log"]
+    sql = _check_sqltext(table, "ck_admin_audit_log_action_valid")
+    assert "user.reset_password" in sql
+
+
+def test_items_attribute_check_constraints():
+    """Phase 23：衣物可选属性的 CHECK 约束与枚举同源。"""
+    table = Base.metadata.tables["items"]
+    assert "'spring'" in _check_sqltext(table, "ck_items_season_valid")
+    assert "'thin'" in _check_sqltext(table, "ck_items_thickness_valid")
+    assert "'casual'" in _check_sqltext(table, "ck_items_occasion_valid")
+    assert "material" in _check_sqltext(table, "ck_items_material_valid")

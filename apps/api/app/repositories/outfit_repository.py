@@ -109,6 +109,23 @@ class OutfitRepository:
             self._commit()
         return deleted
 
+    def create_inspiration(
+        self, *, worn_on: date, occasion: str, note: str | None, items: Sequence[tuple[str, str]]
+    ) -> Outfit:
+        outfit = Outfit(user_id=self._user_id, worn_on=worn_on, occasion=occasion,
+                        note=note, source="inspiration")
+        for position, (name, category) in enumerate(items):
+            outfit.items.append(OutfitItem(item_id=None, item_name=name, item_category=category,
+                                           item_color=None, position=position))
+        try:
+            self._session.add(outfit)
+            self._session.flush()
+        except SQLAlchemyError:
+            self._rollback_quietly()
+            raise
+        self._commit()
+        return outfit
+
     # ------------------------------------------------------------------
     # 查询
     # ------------------------------------------------------------------

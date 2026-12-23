@@ -89,7 +89,7 @@ import logging
 import secrets
 import string
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import case, func, insert, literal_column, select, text, update
 from sqlalchemy.orm import Session as DbSession
@@ -533,6 +533,31 @@ def revoke_others(db: DbSession, *, user_id: int, keep_session_id: int, reason: 
     return result.rowcount
 
 
+def revoke_all_sessions(db: DbSession, *, user_id: int, reason: str) -> int:
+    """撤销该用户**全部**未撤销会话（管理员停用 / 撤销会话用）；返回撤销条数。
+
+    与 `revoke_others` 的差别只有一个：没有 `keep_session_id`。存在的理由是
+    Phase 16 的管理动作必须把目标用户**所有**设备踢下线，包括调用方不可能知道
+    id 的那些 —— 传一个"恰好不存在的 keep_session_id" 去绕过这个参数会让代码
+    读起来像 bug。真正的差异用新函数表达，比给旧函数加一个 `keep: int | None`
+    再在内部拼 `IS NOT NULL` 条件更不容易出错。
+
+    `user_id` 必须是**目标用户**的内部 id，且只能来自管理服务的已授权上下文；
+    它完全决定这条 UPDATE 的作用域，传错就是把无关用户的会话全踢了。
+
+    与 `revoke` / `revoke_others` 一样**不 commit**（D17）：管理停用要把
+    "改状态 + 撤会话 + 写审计"落进同一个事务。
+    """
+    _ensure_reason_allowed(reason)
+
+    result = db.execute(
+        update(Session)
+        .where(Session.user_id == user_id, Session.revoked_at.is_(None))
+        .values(revoked_at=func.now(), revoked_reason=reason)
+    )
+    return result.rowcount
+
+
 # ---------------------------------------------------------------------------
 # 清理
 # ---------------------------------------------------------------------------
@@ -543,12 +568,14 @@ def revoke_others(db: DbSession, *, user_id: int, keep_session_id: int, reason: 
 _PURGE_EXPIRED = text(
     """
     DELETE FROM sessions
-     WHERE absolute_expires_at <= now() - make_interval(days => :retention_days)
+     WHERE absolute_expires_at <= :cutoff
     """
 )
 
 
-def purge_expired(db: DbSession, *, retention_days: int) -> int:
+def purge_expired(
+    db: DbSession, *, retention_days: int, now: datetime | None = None
+) -> int:
     """物理删除"越过绝对到期已经 `retention_days` 天"的会话，返回删除条数。
 
     `retention_days` **必填且没有默认值**：设计文档 §7.4 只写了"超绝对期 N 天后"，
@@ -565,12 +592,23 @@ def purge_expired(db: DbSession, *, retention_days: int) -> int:
     没有后台任务、没有批量循环：一次 DELETE 由调用方（运维脚本 / 将来的定时任务）
     决定频率与批次。引入调度器不在本阶段范围内（§7.4 末行）。
 
+    **Phase 20 起**：常驻清理由 Worker 的 `maintenance` 任务承担，它用
+    `db.retention.stale_session_ids` 按同一判据 (absolute_expires_at <= now-N)
+    分批删除（有 `LIMIT`，不会一次锁住整表）。本函数保留给"一次性清理 / 脚本"，
+    两者判据必须一致，改动时同时改。
+
+    `now` 可注入：Worker 与测试共用同一时间基准，不在 SQL 里读数据库时钟。
+
     不打印令牌或凭据；只记条数。
     """
     if retention_days < 0:
         raise ValueError("retention_days 不能为负：负值会把尚未越过绝对到期的会话删掉")
 
-    result = db.execute(_PURGE_EXPIRED, {"retention_days": retention_days})
+    # 截止时刻由**应用时钟**算好再传进 SQL（`now` 参数便于测试与 Worker 共用同一基准）。
+    # 不写 `now()`：那会让"现在几点"取决于数据库时钟，而 `absolute_expires_at`
+    # 是应用时钟写的 —— 两者混用会让边界在跨时区/时钟漂移时变得不可复现。
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=retention_days)
+    result = db.execute(_PURGE_EXPIRED, {"cutoff": cutoff})
     deleted = result.rowcount or 0
     if deleted:
         logger.info("清理过期会话 %d 条（绝对到期后保留 %d 天）", deleted, retention_days)

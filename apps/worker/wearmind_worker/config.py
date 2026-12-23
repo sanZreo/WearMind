@@ -88,6 +88,21 @@ def _fields_from(exc: ValidationError) -> str:
     return "，".join(sorted(names)) or "未指明字段"
 
 
+def safe_export_root(settings: Settings) -> Path:
+    """导出存储根。与上传根同样挡掉"明显不该删"的目录。
+
+    额外要求：不能与 `UPLOAD_DIR` 相同（`Settings.export_root` 已经校验，
+    这里再比一次是因为 Worker 也可能被单独的运维命令启动）。
+    """
+    root = settings.export_root.expanduser().resolve()
+    forbidden = {Path(root.anchor).resolve(), Path.home().resolve(), REPO_ROOT.resolve()}
+    if root in forbidden:
+        raise ConfigError("EXPORT_DIR 不能指向文件系统根、仓库根或用户家目录")
+    if root == safe_upload_root(settings):
+        raise ConfigError("EXPORT_DIR 不能与 UPLOAD_DIR 相同")
+    return root
+
+
 def safe_upload_root(settings: Settings) -> Path:
     """存储根的绝对路径，并挡掉"明显不该删"的目录。
 
@@ -111,5 +126,6 @@ __all__ = [
     "ConfigError",
     "load_settings",
     "resolve_env_file",
+    "safe_export_root",
     "safe_upload_root",
 ]

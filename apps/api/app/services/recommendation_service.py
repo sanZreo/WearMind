@@ -55,6 +55,7 @@ from app.repositories.item_repository import ItemRepository
 from app.repositories.preference_repository import PreferenceRepository
 from app.repositories.receipt_repository import ReceiptRepository
 from app.services.llm_fallback import FallbackReason, ModelUsage, fallback_for
+from app.services.outfit_weather import OutfitWeather
 from app.services.recommendation_rules import (
     MAX_CANDIDATES,
     RULES_VERSION,
@@ -70,7 +71,7 @@ from app.services.workflow import StepReporter, StepStatus
 logger = logging.getLogger(__name__)
 
 #: 天气没接入时给用户看的一句话。刻意写"没有数据"，而不是"今天适合穿薄外套"。
-WEATHER_NOTE = "本阶段没有接入天气服务，这一份推荐不参考天气。请按当天实际情况增减衣物。"
+WEATHER_NOTE = "本次按衣柜、偏好与场合搭配，未使用天气。"
 
 #: 理由长度上限（字符）。超过即视为模型没遵守契约，整体拒绝。
 MAX_REASON_CHARS = 240
@@ -143,6 +144,7 @@ class RecommendationResult:
     wardrobe_total: int = 0
     #: 真正参与组合的有多少件。`considered < total` 时界面必须说明"其余未参与"。
     wardrobe_considered: int = 0
+    weather: OutfitWeather | None = None
 
 
 @dataclass(frozen=True)
@@ -297,7 +299,7 @@ class RecommendationService:
             occasion=result.occasion.value,
             variant=result.variant,
             source=result.source,
-            rules_version=RULES_VERSION,
+            rules_version="rules-3-weather" if result.weather else RULES_VERSION,
             candidates=candidates,
             ttl_hours=self._settings.feedback_receipt_ttl_hours,
             retention_days=self._settings.feedback_retention_days,
@@ -321,6 +323,7 @@ class RecommendationService:
         time_budget_s: float | None = None,
         disliked_signatures: Sequence[str] = (),
         liked_signatures: Sequence[str] = (),
+        weather: OutfitWeather | None = None,
     ) -> RecommendationResult:
         """纯排序：输入是**已经读好的**衣物与偏好，不碰数据库。
 
@@ -336,6 +339,7 @@ class RecommendationService:
             max_items=self._settings.recommendation_max_items,
             disliked_signatures=disliked_signatures,
             liked_signatures=liked_signatures,
+            weather=weather,
         )
 
         if plan.status is not PlanStatus.ok or not plan.candidates:
@@ -511,6 +515,14 @@ class RecommendationService:
             model=structured.info.model,
             fake=structured.info.fake,
             latency_ms=structured.latency_ms,
+            label=structured.info.label,
+            billing=structured.info.billing,
+            prompt_tokens=(
+                structured.usage.prompt_tokens if structured.usage is not None else None
+            ),
+            completion_tokens=(
+                structured.usage.completion_tokens if structured.usage is not None else None
+            ),
         )
         logger.info(
             "recommendation.generated status=ok candidates=%d source=model items=%d latency_ms=%d",

@@ -123,6 +123,31 @@ def test_schema_mismatch_raises_invalid_output():
         client.generate_structured(TextRequest(prompt="x"), OutfitIdea)
 
 
+def test_single_fenced_block_is_accepted():
+    """整条回复是一个围栏代码块时按内容解析。
+
+    真实端点上的模型经常无视"不要用代码块"，这时失败原因是**外壳**而不是能力。
+    把它当成 `invalid_output` 会让首轮接入的结论完全错位。
+    """
+    provider = FakeProvider(
+        responses=['```json\n{"title": "通勤", "item_ids": [1]}\n```']
+    )
+    client = make_client(provider)
+
+    result = client.generate_structured(TextRequest(prompt="x"), OutfitIdea)
+
+    assert result.value.title == "通勤"
+
+
+def test_prose_around_json_is_still_rejected():
+    """前后带解释性文字时不猜 —— 只认"整条就是围栏"，不做"从散文里挑 JSON"。"""
+    client = make_client(
+        FakeProvider(responses=['好的，结果如下：{"title": "通勤", "item_ids": [1]}'])
+    )
+    with pytest.raises(LlmInvalidOutput):
+        client.generate_structured(TextRequest(prompt="x"), OutfitIdea)
+
+
 def test_invalid_output_does_not_leak_values():
     """错误消息里不能出现模型输出的内容（它可能是用户数据）。"""
     client = make_client(FakeProvider(responses=['{"title": "SECRET-VALUE-123"}']))

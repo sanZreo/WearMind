@@ -148,9 +148,9 @@ def test_policy_error_never_echoes_the_password() -> None:
 
 def test_verify_does_not_apply_policy_so_old_passwords_still_work() -> None:
     # 策略只在「设置/修改」时执行；若登录也校验，收紧策略后老用户会被永久锁死。
-    # 这里绕过 hash_password 直接造一个 8 字符的「历史遗留」哈希。
-    legacy_phc = PasswordHasher().hash("oldpass1")
+    # 这里绕过 hash_password 直接造一个 7 字符的「历史遗留」哈希。
+    legacy_phc = PasswordHasher().hash("oldpas1")
 
-    assert verify_password("oldpass1", legacy_phc)[0] is True
+    assert verify_password("oldpas1", legacy_phc)[0] is True
     with pytest.raises(PasswordPolicyError):
-        hash_password("oldpass1")
+        hash_password("oldpas1")

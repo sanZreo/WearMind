@@ -17,12 +17,15 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.enums import ItemCategory
+from app.models.enums import ItemCategory, ItemSeason, ItemThickness, OutfitOccasion
 
 # 与数据库列长度保持一致（items.name VARCHAR(120) / color VARCHAR(32) / image_ref VARCHAR(512)）
 ItemName = Annotated[str, Field(min_length=1, max_length=120)]
 ItemColor = Annotated[str, Field(max_length=32)]
 ImageRef = Annotated[str, Field(max_length=512)]
+ItemMaterial = Annotated[str, Field(max_length=32)]
+ItemBrand = Annotated[str, Field(max_length=40)]
+ItemSize = Annotated[str, Field(max_length=16)]
 
 
 def _blank_to_none(value: str | None) -> str | None:
@@ -46,6 +49,13 @@ class ItemCreate(BaseModel):
         max_length=512,
         description="图片引用键（本阶段只保存已有引用，不提供上传接口）",
     )
+    # Phase 23：可选属性。全部可以省略/为 null（= 未填写）。
+    season: ItemSeason | None = Field(default=None, description="适穿季节，可空")
+    thickness: ItemThickness | None = Field(default=None, description="厚薄，可空")
+    material: ItemMaterial | None = Field(default=None, description="材质，可空")
+    occasion: OutfitOccasion | None = Field(default=None, description="适用场合，可空")
+    brand: ItemBrand | None = Field(default=None, description="品牌，可空")
+    size: ItemSize | None = Field(default=None, description="尺码，可空")
 
     @field_validator("name")
     @classmethod
@@ -54,7 +64,7 @@ class ItemCreate(BaseModel):
             raise ValueError("衣物名称不能为空或全空白")
         return value
 
-    @field_validator("color", "image_ref")
+    @field_validator("color", "image_ref", "material", "brand", "size")
     @classmethod
     def _normalize_optional_text(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
@@ -69,6 +79,14 @@ class ItemUpdate(BaseModel):
     category: ItemCategory | None = Field(default=None, description="新类别")
     color: ItemColor | None = Field(default=None, description="新颜色；传 null 表示清空")
     image_ref: str | None = Field(default=None, description="新的图片引用；传 null 表示清空")
+    season: ItemSeason | None = Field(default=None, description="新季节；传 null 表示清空")
+    thickness: ItemThickness | None = Field(default=None, description="新厚薄；传 null 表示清空")
+    material: ItemMaterial | None = Field(default=None, description="新材质；传 null 表示清空")
+    occasion: OutfitOccasion | None = Field(
+        default=None, description="新适用场合；传 null 表示清空"
+    )
+    brand: ItemBrand | None = Field(default=None, description="新品牌；传 null 表示清空")
+    size: ItemSize | None = Field(default=None, description="新尺码；传 null 表示清空")
 
     @field_validator("name")
     @classmethod
@@ -79,7 +97,7 @@ class ItemUpdate(BaseModel):
             raise ValueError("衣物名称不能为空或全空白")
         return value
 
-    @field_validator("color", "image_ref")
+    @field_validator("color", "image_ref", "material", "brand", "size")
     @classmethod
     def _normalize_optional_text(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
@@ -104,6 +122,12 @@ class ItemRead(BaseModel):
     category: ItemCategory
     color: str | None
     image_ref: str | None
+    season: ItemSeason | None = None
+    thickness: ItemThickness | None = None
+    material: str | None = None
+    occasion: OutfitOccasion | None = None
+    brand: str | None = None
+    size: str | None = None
     created_at: datetime
     updated_at: datetime
 

@@ -96,6 +96,7 @@ def resolve_user_context(request: Request, session: Session) -> UserContext:
         user_id=user.id,
         public_id=user.public_id,
         origin=UserOrigin.development_identity,
+        role=user.role,
     )
 
 
@@ -116,11 +117,22 @@ def _context_from_session(raw_token: str, session: Session) -> UserContext:
         audit.authentication_missing(reason="user_missing")
         raise AuthenticationRequired()
 
+    # Phase 16：账号被停用后**已有会话也立刻失效**。判据读的是每次请求都重新取的
+    # `users.status`，不是会话行上的某个快照 —— 否则"停用"要等到会话过期才生效，
+    # 而那正好是最需要它立刻生效的场景。
+    #
+    # 对外仍是同一个 401（与"令牌无效"同形）：停用状态不构成可探测的信号。
+    # 成因只进日志。
+    if not user.is_active:
+        audit.authentication_missing(reason="account_disabled")
+        raise AuthenticationRequired()
+
     return UserContext(
         user_id=user.id,
         public_id=user.public_id,
         origin=UserOrigin.authenticated,
         session_id=resolved.session_id,
+        role=user.role,
     )
 
 

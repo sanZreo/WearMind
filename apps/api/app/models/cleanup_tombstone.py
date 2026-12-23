@@ -57,10 +57,10 @@ from app.models.enums import CleanupKind, CleanupState
 _KINDS_IN = ", ".join(f"'{value}'" for value in CleanupKind.values())
 _STATES_IN = ", ".join(f"'{value}'" for value in CleanupState.values())
 
-#: 与 `draft_images` / `item_images` 同一个形态约束。清理队列只接受随机键，
-#: 于是"往队列里塞 `../../etc/passwd`"在数据库层就写不进去 —— 这是路径穿越的
-#: 第一道（也是唯一不依赖应用代码的）防线。
-STORAGE_KEY_PATTERN = r"^[0-9a-f]{32}\.(jpg|png)$"
+#: 与 `draft_images` / `item_images` 同一个形态约束；Phase 19 起加上导出文件的
+#: `.json`。清理队列只接受随机键，于是"往队列里塞 `../../etc/passwd`"在数据库层
+#: 就写不进去 —— 这是路径穿越的第一道（也是唯一不依赖应用代码的）防线。
+STORAGE_KEY_PATTERN = r"^[0-9a-f]{32}\.(jpg|png|json)$"
 
 
 class CleanupTombstone(Base, TimestampMixin):

@@ -27,9 +27,12 @@ from app.core.redact import email_fingerprint, safe_text
 
 logger = logging.getLogger("app.audit")
 
-#: 登录失败的三个成因（§12）。**不要**在这里加"邮箱是否存在"这类更细的分类：
-#: `no_identity` 与 `bad_password` 的区分已经足够排障，再细化就是把枚举答案写进日志。
-LOGIN_FAILURE_REASONS: Final = frozenset({"no_identity", "bad_password", "rate_limited"})
+#: 登录失败的四个成因（§12；`disabled` 是 Phase 16 补的）。
+#: **不要**在这里加"邮箱是否存在"这类更细的分类：`no_identity` 与 `bad_password`
+#: 的区分已经足够排障，再细化就是把枚举答案写进日志。
+LOGIN_FAILURE_REASONS: Final = frozenset(
+    {"no_identity", "bad_password", "rate_limited", "disabled"}
+)
 
 #: 会话解析失败的成因（只进日志，响应仍是统一的 401 —— §10）。
 SESSION_REJECTION_REASONS: Final = frozenset(

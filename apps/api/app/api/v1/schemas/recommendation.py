@@ -18,6 +18,7 @@ from datetime import date, timedelta
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.enums import ItemCategory, OutfitOccasion
+from app.services.outfit_weather import OutfitWeather
 from app.services.recommendation_rules import MAX_CANDIDATES, PlanStatus
 from app.services.recommendation_workflow import MAX_NOTE_CHARS, MAX_VARIANT
 from app.services.workflow import MAX_STEPS, StepStatus, WorkflowOutcome
@@ -29,6 +30,7 @@ _MIN_WORN_ON = date(2000, 1, 1)
 
 class RecommendationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    weather: OutfitWeather | None = None
 
     worn_on: date | None = Field(
         default=None,
@@ -91,7 +93,7 @@ class CandidateOut(BaseModel):
 
 
 class WeatherOut(BaseModel):
-    """天气占位。**本阶段没有接天气**，所以永远是 `available=false`。"""
+    """本次候选是否实际使用天气，以及本地规则的搭配说明。"""
 
     available: bool = False
     note: str
@@ -112,12 +114,23 @@ class WardrobeUsageOut(BaseModel):
 
 
 class ModelUsageOut(BaseModel):
-    """模型调用元信息。`fake=true` 的结果不会被当成真实模型输出展示。"""
+    """模型调用元信息。`fake=true` 的结果不会被当成真实模型输出展示。
+
+    `billing` 回答"这次花的是谁的额度"：`personal` 是用户自己的 Key（费用由该
+    Key 所属账号承担），`public` 是服务端配置的公共模型。**没有余额与账单字段** ——
+    服务端没有查询接口，画一个数字出来就是编的。
+    """
 
     provider: str
+    #: 面向用户的供应商名；`null` 时界面退回适配器名
+    provider_label: str | None = None
     model: str
     fake: bool
     latency_ms: int | None
+    billing: str = Field(default="none", description="`personal` / `public` / `none`")
+    #: 供应商真的返回了 usage 才有值；拿不到就是 null，不估算
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class ExecutionStepOut(BaseModel):

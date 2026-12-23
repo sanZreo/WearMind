@@ -61,6 +61,22 @@ CSRF_SESSION_POLICY: Final = (60, timedelta(hours=1))
 #: 单次请求会读衣柜并可能发起一次模型调用，比普通读接口贵得多；
 #: 20 次足够"改日期/换一批"地连点，又不至于让一个人占满进程的模型闸门。
 RECOMMEND_USER_POLICY: Final = (20, timedelta(minutes=1))
+#: 管理写操作：每管理员每分钟 20 次（Phase 16）。
+#: 管理面是人工操作，正常使用远低于这个数；它拦的是"拿着一个管理员会话跑脚本"。
+#: 按**操作者**计而不是按目标计：被操作对象是别人，用它做 key 会让"批量停用
+#: 一百个人"各自只算一次。
+ADMIN_WRITE_POLICY: Final = (20, timedelta(minutes=1))
+
+#: 测试连接：每用户每小时 10 次。默认值可被 `MODEL_KEY_TESTS_PER_HOUR` 覆盖，
+#: 这里只是 `allow()` 路径的兜底（实际路由用 `hit(limit=...)` 取配置值）。
+MODEL_TEST_POLICY: Final = (10, timedelta(hours=1))
+
+#: 自助删号：每用户每小时 5 次（含密码确认，失败也算一次）
+ACCOUNT_DELETE_POLICY: Final = (5, timedelta(hours=1))
+#: 购物搜索/同款推荐：每用户每分钟 30 次（Phase 21）。
+#: 当前内置目录是内存运算，但接入真实平台后每次都会产生出站请求；
+#: 现在就按"会联网"的量级设上限，接平台时不需要再回头补限流。
+SHOPPING_USER_POLICY: Final = (30, timedelta(minutes=1))
 
 #: 连续失败多少次之后开始退避（§11.3：连续 5 次失败）
 LOGIN_FAILURE_THRESHOLD: Final = 5
@@ -84,6 +100,19 @@ class KeyKind(StrEnum):
     register_ip = "register:ip:"
     csrf_session = "csrf:sid:"
     recommend_user = "recommend:uid:"
+    #: 管理写操作（Phase 16）。按操作者的内部 user_id 计。
+    admin_write = "admin:uid:"
+    #: "测试连接"（Phase 17 补充 BYOK）。按操作者计：它每次都会真的调用一次供应商。
+    model_test = "model:test:uid:"
+    #: 本人数据导出（Phase 19）。按用户计：同步生成文件，属于低频操作。
+    export_user = "export:uid:"
+    #: 自助删号（Phase 19）。带密码确认，必须有上限防止当成撞库入口。
+    account_delete = "account:delete:uid:"
+    #: 找回密码申请（Phase 19）。按 IP 与邮箱指纹各计一次。
+    password_reset_ip = "reset:ip:"
+    password_reset_account = "reset:acct:"
+    #: 购物平台搜索 / 同款推荐（Phase 21）。按用户计，上限见 SHOPPING_USER_POLICY。
+    shopping_user = "shop:uid:"
 
 
 #: key 前缀 → (limit, window)。`allow()` 按它取策略；缺一项就只能靠调用方传参，
@@ -95,6 +124,10 @@ _POLICIES: Final[dict[str, tuple[int, timedelta]]] = {
     KeyKind.register_ip.value: REGISTER_IP_POLICY,
     KeyKind.csrf_session.value: CSRF_SESSION_POLICY,
     KeyKind.recommend_user.value: RECOMMEND_USER_POLICY,
+    KeyKind.admin_write.value: ADMIN_WRITE_POLICY,
+    KeyKind.model_test.value: MODEL_TEST_POLICY,
+    KeyKind.account_delete.value: ACCOUNT_DELETE_POLICY,
+    KeyKind.shopping_user.value: SHOPPING_USER_POLICY,
 }
 
 

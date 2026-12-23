@@ -36,6 +36,8 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import CompoundSelect, Select, exists, select
 
+from app.models.auth_session import Session as AuthSession
+from app.models.data_lifecycle import AuthToken
 from app.models.draft_image import DraftImage
 from app.models.recommendation import RecommendationFeedback, RecommendationReceipt
 from app.models.worker_run import WorkerRun
@@ -116,4 +118,54 @@ def stale_worker_run_ids(*, now: datetime, retention_days: int, limit: int) -> S
     )
 
 
-__all__ = ["due_receipt_ids", "expired_draft_ids", "stale_worker_run_ids", "utcnow"]
+def stale_session_ids(
+    *, now: datetime, retention_days: int, limit: int
+) -> Select[tuple[int]]:
+    """该删的会话 id（Phase 20）。
+
+    判据只有一条：`absolute_expires_at <= now - retention_days`。
+
+    为什么只按绝对到期：已撤销 / 空闲过期的行都还没有越过硬上限，它们保留着
+    `revoked_reason` 与 `last_seen_at` —— 这是回答"为什么被登出"的唯一线索。
+    清理的目的是控制表大小，不是抹掉证据（与 `purge_expired` 同一套理由）。
+
+    按 `absolute_expires_at` 升序：最老的最先删，批量上限下也不会"一直删新的"。
+    """
+    cutoff = now - timedelta(days=retention_days)
+    return (
+        select(AuthSession.id)
+        .where(AuthSession.absolute_expires_at <= cutoff)
+        .order_by(AuthSession.absolute_expires_at.asc(), AuthSession.id.asc())
+        .limit(limit)
+    )
+
+
+def stale_auth_token_ids(
+    *, now: datetime, retention_days: int, limit: int
+) -> Select[tuple[int]]:
+    """该删的认证令牌 id（Phase 20）。
+
+    `auth_tokens` 只存 SHA-256 摘要，过期后没有任何校验价值；不清理它会让表
+    随每次"找回密码"增长，且这些行仍关联着 user_id（超期保留个人数据）。
+
+    判据用 `expires_at` 而不是 `consumed_at`：两者都到期之后才删，语义最简单，
+    也不会因为"邮件发送失败被主动作废"（有 consumed_at、expires_at 仍在未来）
+    而提前删除一条刚写的记录。
+    """
+    cutoff = now - timedelta(days=retention_days)
+    return (
+        select(AuthToken.id)
+        .where(AuthToken.expires_at <= cutoff)
+        .order_by(AuthToken.expires_at.asc(), AuthToken.id.asc())
+        .limit(limit)
+    )
+
+
+__all__ = [
+    "due_receipt_ids",
+    "expired_draft_ids",
+    "stale_auth_token_ids",
+    "stale_session_ids",
+    "stale_worker_run_ids",
+    "utcnow",
+]

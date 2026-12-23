@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from app.llm import Capability, ModelInfo, TextRequest, TimeBudget, VisionRequest
-from app.llm.types import ProviderResponse
+from app.llm.types import ProviderResponse, TokenUsage
 
 
 class ScriptedProvider:
@@ -27,10 +27,14 @@ class ScriptedProvider:
         vision: bool = False,
         provider: str = "stub",
         model: str = "stub-1",
+        label: str | None = None,
+        billing: str = "none",
+        usage: TokenUsage | None = None,
     ) -> None:
         self._responses = list(responses or [])
         self._vision_responses = list(vision_responses or [])
         self._error = error
+        self._usage = usage
         self.calls: list[TextRequest] = []
         self.vision_calls: list[VisionRequest] = []
         capabilities = {Capability.text, Capability.structured_output}
@@ -41,6 +45,8 @@ class ScriptedProvider:
             model=model,
             capabilities=frozenset(capabilities),
             fake=False,
+            label=label,
+            billing=billing,
         )
 
     @property
@@ -56,11 +62,11 @@ class ScriptedProvider:
         if self._error is not None:
             raise self._error
         text = self._responses.pop(0) if self._responses else "{}"
-        return ProviderResponse(text=text, model=self._info.model)
+        return ProviderResponse(text=text, model=self._info.model, usage=self._usage)
 
     def complete_vision(self, request: VisionRequest, budget: TimeBudget) -> ProviderResponse:
         self.vision_calls.append(request)
         if self._error is not None:
             raise self._error
         text = self._vision_responses.pop(0) if self._vision_responses else "{}"
-        return ProviderResponse(text=text, model=self._info.model)
+        return ProviderResponse(text=text, model=self._info.model, usage=self._usage)

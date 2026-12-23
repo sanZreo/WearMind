@@ -314,3 +314,83 @@ def test_delete_twice_is_404(api_client):
     created = api_client.post(BASE, json={"name": "白衬衫", "category": "top"}).json()
     assert api_client.delete(f"{BASE}/{created['id']}").status_code == 204
     assert api_client.delete(f"{BASE}/{created['id']}").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Phase 23：衣物可选属性
+# ---------------------------------------------------------------------------
+
+
+def test_create_with_attributes_round_trips(api_client):
+    resp = api_client.post(
+        BASE,
+        json={
+            "name": "羊毛大衣",
+            "category": "outerwear",
+            "color": "驼色",
+            "season": "winter",
+            "thickness": "thick",
+            "material": "羊毛",
+            "occasion": "work",
+            "brand": "示例牌",
+            "size": "M",
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["season"] == "winter"
+    assert body["thickness"] == "thick"
+    assert body["material"] == "羊毛"
+    assert body["occasion"] == "work"
+    assert body["brand"] == "示例牌"
+    assert body["size"] == "M"
+
+    read = api_client.get(f"{BASE}/{body['id']}")
+    assert read.status_code == 200
+    assert read.json()["season"] == "winter"
+
+
+def test_create_without_attributes_returns_nulls(api_client):
+    resp = api_client.post(BASE, json={"name": "基础T恤", "category": "top"})
+    assert resp.status_code == 201
+    body = resp.json()
+    for field in ("season", "thickness", "material", "occasion", "brand", "size"):
+        assert body[field] is None
+
+
+def test_patch_updates_and_clears_attributes(api_client):
+    created = api_client.post(
+        BASE, json={"name": "衬衫", "category": "top", "season": "spring", "size": "L"}
+    ).json()
+    updated = api_client.patch(
+        f"{BASE}/{created['id']}", json={"season": "autumn", "material": "棉"}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["season"] == "autumn"
+    assert updated.json()["material"] == "棉"
+    assert updated.json()["size"] == "L"
+
+    cleared = api_client.patch(
+        f"{BASE}/{created['id']}", json={"season": None, "material": ""}
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["season"] is None
+    assert cleared.json()["material"] is None
+    assert cleared.json()["size"] == "L"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("season", "monsoon"),
+        ("thickness", "ultra"),
+        ("occasion", "gala"),
+        ("brand", "x" * 41),
+        ("size", "x" * 17),
+        ("material", "x" * 33),
+    ],
+)
+def test_invalid_attributes_rejected(api_client, field, value):
+    created = api_client.post(BASE, json={"name": "测试衣物", "category": "top"}).json()
+    resp = api_client.patch(f"{BASE}/{created['id']}", json={field: value})
+    assert resp.status_code == 422
