@@ -1,5 +1,5 @@
 #!/bin/sh
-# WearMind 备份：数据库 + 私有图片（Phase 14）
+# WearMind 备份：数据库 + 私有图片（Phase 14），可选导出文件（Phase 20）
 #
 # 用法：
 #   DATABASE_URL='postgresql+psycopg://...' \
@@ -7,10 +7,18 @@
 #   PG_DUMP=/usr/lib/postgresql/17/bin/pg_dump \
 #   sh scripts/backup.sh /backups
 #
+#   # 需要连导出 JSON 一起备（例如马上要迁机器、想保留未过期的导出）：
+#   EXPORT_DIR=/data/exports sh scripts/backup.sh /backups
+#
 # 输出（同一个目录，同一分钟）：
 #   db-<UTC 时间>.dump         pg_dump 自定义格式（可 pg_restore 选择性恢复）
 #   uploads-<UTC 时间>.tar.gz  图片目录整体（保留相对路径）
+#   exports-<UTC 时间>.tar.gz  仅当设置了 EXPORT_DIR；这些文件 24h 过期、可重建
 #   MANIFEST-<UTC 时间>.txt    文件名、字节数、sha256、行数与文件数
+#
+# 为什么 exports 是**可选**：它们有 TTL（默认 24h），过期后由 Worker 删行删文件，
+# 内容也能由用户重新导出。但"可重建"不等于"不该备"——迁移机器时用户手里的
+# 下载链接会失效，所以给了这个开关，而不是替运维决定。
 #
 # ## 一致性窗口（必须知道）
 #
@@ -36,15 +44,21 @@ fi
 : "${UPLOAD_DIR:?必须设置 UPLOAD_DIR}"
 
 PG_DUMP=${PG_DUMP:-pg_dump}
+#: 可选：导出 JSON 卷。不设 = 不备份（它们是 TTL 文件，见头部说明）。
+EXPORT_DIR=${EXPORT_DIR:-}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 
 mkdir -p "$OUT_DIR"
 DB_FILE="$OUT_DIR/db-$STAMP.dump"
 UP_FILE="$OUT_DIR/uploads-$STAMP.tar.gz"
+EX_FILE=""
+if [ -n "$EXPORT_DIR" ]; then
+    EX_FILE="$OUT_DIR/exports-$STAMP.tar.gz"
+fi
 MANIFEST="$OUT_DIR/MANIFEST-$STAMP.txt"
 
 # pg_dump 失败时别留下一个 0 字节的"备份"——那比没有更危险
-trap 'rm -f "$DB_FILE" "$UP_FILE" "$MANIFEST" 2>/dev/null || true' EXIT HUP INT TERM
+trap 'rm -f "$DB_FILE" "$UP_FILE" "$EX_FILE" "$MANIFEST" 2>/dev/null || true' EXIT HUP INT TERM
 
 # 应用里的连接串是 SQLAlchemy 形态（`postgresql+psycopg://`），而 libpq 的 `pg_dump`
 # 只认 `postgresql://`。这里把它拆成 PG* 环境变量：
@@ -93,6 +107,14 @@ else
     tar -czf "$UP_FILE" --files-from /dev/null
 fi
 
+if [ -n "$EX_FILE" ]; then
+    if [ -d "$EXPORT_DIR" ]; then
+        tar -czf "$EX_FILE" -C "$(dirname "$EXPORT_DIR")" "$(basename "$EXPORT_DIR")"
+    else
+        tar -czf "$EX_FILE" --files-from /dev/null
+    fi
+fi
+
 {
     echo "created_at_utc=$STAMP"
     echo "db_file=$(basename "$DB_FILE") bytes=$(wc -c < "$DB_FILE")"
@@ -100,7 +122,15 @@ fi
     echo "uploads_file=$(basename "$UP_FILE") bytes=$(wc -c < "$UP_FILE")"
     echo "uploads_sha256=$(sha256sum "$UP_FILE" | cut -d' ' -f1)"
     echo "uploads_file_count=$(find "$UPLOAD_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    if [ -n "$EX_FILE" ]; then
+        echo "exports_file=$(basename "$EX_FILE") bytes=$(wc -c < "$EX_FILE")"
+        echo "exports_sha256=$(sha256sum "$EX_FILE" | cut -d' ' -f1)"
+        echo "exports_file_count=$(find "$EXPORT_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    else
+        # 显式写"没备"，比让读 MANIFEST 的人猜"是漏了还是没有"要好
+        echo "exports_file=skipped(EXPORT_DIR not set)"
+    fi
 } > "$MANIFEST"
 
 trap - EXIT HUP INT TERM
-echo "backup ok: $DB_FILE $UP_FILE $MANIFEST"
+echo "backup ok: $DB_FILE $UP_FILE ${EX_FILE:-exports=skipped} $MANIFEST"

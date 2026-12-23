@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend / ruff + pytest
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: wearmind
+          POSTGRES_PASSWORD: wearmind_ci
+          POSTGRES_DB: wearmind_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wearmind -d wearmind_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      # 测试与迁移指向同一隔离 schema；不使用任何真实凭据。
+      TEST_DATABASE_URL: postgresql+psycopg://wearmind:wearmind_ci@localhost:5432/wearmind_test?options=-csearch_path%3Dwm_ci
+      DATABASE_URL: postgresql+psycopg://wearmind:wearmind_ci@localhost:5432/wearmind_test?options=-csearch_path%3Dwm_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Lint (ruff)
+        run: uv run ruff check apps/api apps/worker
+      - name: Create isolated schema
+        run: |
+          uv run python - <<'PY'
+          import os
+
+          import psycopg
+          from sqlalchemy.engine import make_url
+
+          url = make_url(os.environ["TEST_DATABASE_URL"])
+          dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+          with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+              cur.execute("CREATE SCHEMA IF NOT EXISTS wm_ci")
+          print("schema wm_ci ready")
+          PY
+      - name: Migrate (alembic)
+        working-directory: apps/api
+        run: uv run alembic upgrade head
+      - name: Tests (pytest)
+        # `-o addopts=`：项目默认带 -q，汇总行会被吃掉。
+        run: uv run pytest apps/api/tests -o addopts= -p no:cacheprovider
+
+  frontend:
+    name: frontend / tsc + eslint + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check (tsc)
+        run: npx tsc --noEmit
+      - name: Lint (eslint)
+        run: npx eslint .
+      - name: Build (next)
+        run: npx next build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"

@@ -13,7 +13,14 @@
 #    防止超大 body 先被代理读进内存/磁盘。两者都设，值是"应用上限 + 一点余量"。
 
 {
-	email {$ACME_EMAIL}
+	# **`email` 指令默认不启用**：Caddy 对它的参数个数是硬校验，`ACME_EMAIL` 为空时
+	# 这一行会变成 `email` 后面没有参数 → 整个 Caddyfile 解析失败、代理起不来
+	# （实测 `caddy validate` 报 "wrong argument count ... after 'email'"）。
+	# 公开部署需要 ACME 证书到期提醒时，把下面这行取消注释并填**真实**运维邮箱：
+	#   email ops@example.com
+	# 注意：填了就必须是非空的有效邮箱，否则仍会解析失败。
+	#
+	# email {$ACME_EMAIL}
 	# 管理 API 只监听本地回环（默认行为）。显式写出来，避免将来有人用
 	# `--resume` / 自定义镜像把它开到 0.0.0.0。
 	admin off
@@ -40,6 +47,22 @@
 		Cross-Origin-Opener-Policy "same-origin"
 		# 不回显服务端软件与版本
 		-Server
+		# Next 默认会带 `X-Powered-By`；next.config.ts 已关，这里再删一次，
+		# 覆盖"绕过代理直连 web 容器"的排障场景
+		-X-Powered-By
+
+		# CSP 基线：只允许同源资源，禁止 object/embed 与整页被嵌套。
+		#
+		# **`script-src 'unsafe-inline'` 是当前的诚实妥协**：Next 的 RSC 流式响应
+		# 用内联 `<script>` 推送 payload，没有 nonce 时加严格策略会白屏。
+		# 它仍然挡住了三类事：外域脚本、`<base>` 劫持、插件/框架嵌套 —— 比没有强，
+		# 但不是"零内联"。要做严格版需给 Next 接 nonce 中间件，属独立改动。
+		#
+		# `img-src blob:` 是必需的：衣物图片经授权接口取回后以 blob: URL 呈现。
+		# `connect-src 'self'` 够用：天气请求走同源 `/weather-service`，不直连外域。
+		Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:"
+		# 只放行同源定位（天气需要）；摄像头、麦克风、支付、USB 一律关闭
+		Permissions-Policy "camera=(), microphone=(), geolocation=(self), payment=(), usb=()"
 	}
 
 	# 健康检查与 API 必须在**同一个源**上：会话 Cookie 是 SameSite=Lax，

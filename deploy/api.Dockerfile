@@ -29,7 +29,9 @@ RUN groupadd --gid 10001 app \
 
 WORKDIR /app
 
-# 只拷运行需要的目录（tests / docs / var 都不进镜像）
+# 只拷运行需要的目录（tests / docs / var 都不进镜像）。
+# `scripts/admin_cli.py` 是容器内的运维入口（首位管理员 / 离线重置口令），
+# 只拷这一个脚本，其余 scripts 仍在 .dockerignore 里排除。
 COPY pyproject.toml uv.lock ./
 COPY apps/api/pyproject.toml apps/api/pyproject.toml
 COPY apps/worker/pyproject.toml apps/worker/pyproject.toml
@@ -37,6 +39,7 @@ COPY apps/api/app apps/api/app
 COPY apps/api/migrations apps/api/migrations
 COPY apps/api/alembic.ini apps/api/alembic.ini
 COPY apps/worker/wearmind_worker apps/worker/wearmind_worker
+COPY scripts/admin_cli.py scripts/admin_cli.py
 
 # 源码必须在 `uv sync` **之前**就位：workspace 的两个成员（wearmind-api /
 # wearmind-worker）是要被装进虚拟环境的包，`hatchling` 打包时读不到
@@ -47,8 +50,19 @@ RUN uv sync --frozen --no-dev
 # 虚拟环境在 /opt/venv，运行用户必须能读（sync 是 root 跑的）
 RUN chown -R app:app /opt/venv
 
-# 私有图片目录：命名卷首次挂载时继承这里的属主，因此 app 用户可写
-RUN mkdir -p /data/uploads && chown -R app:app /data
+# 私有数据目录：**必须在镜像里预创建并 chown**。
+#
+# 命名卷首次挂载到"镜像里不存在的路径"时，Docker 在卷里建一个 root:root 的目录，
+# 容器里的 app（uid 10001）既不能创建也不能删除文件。表现不是部署失败，而是
+# 运行时才炸：`POST /me/export` 500（EACCES）、Worker 删导出文件失败进重试。
+# 这正是 Phase 19 启用前的实测缺口 —— 旧镜像只建了 /data/uploads，
+# `exports` 卷初始化后属主是 root。
+#
+# 0700：只有运行用户能进；导出文件本身另写 0600。不放开给 group/other，
+# 也不使用 chmod 777 —— 权限靠"属主一致"解决，不靠"人人可写"。
+RUN mkdir -p /data/uploads /data/exports \
+    && chown -R app:app /data \
+    && chmod 0700 /data/uploads /data/exports
 
 USER app
 ENV PATH="/opt/venv/bin:${PATH}"

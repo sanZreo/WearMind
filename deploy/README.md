@@ -12,6 +12,22 @@ worker(清理任务) ──> db(PostgreSQL 17) + uploads 卷
 `api` / `web` / `db` **都不发布端口**：唯一入口是代理的 80/443。
 图片卷只挂给 `api` 与 `worker`，没有"静态目录直接下载"的路径。
 
+## 0.1 当前受控试用环境（与本文的 80/443 不同）
+
+本机正在运行的是**隔离项目**，不是本文默认的 `deploy/compose.yaml` 单文件部署：
+
+```bash
+COMPOSE='docker compose -p wearmind-p16 -f deploy/compose.yaml \
+  -f var/e2e/p16/compose.override.yaml --env-file var/e2e/p16/env'
+```
+
+- 入口固定在 **https://app.localhost:18443**（HTTP 18080 仅作跳转），
+  不是 80/443；override 还关闭了自动重启与 `env_file`，变量全部来自 `--env-file`。
+- 已实测可用的命令只有：`build api web worker`、`run --rm migrate`、
+  `up -d api web worker`、`ps`、`exec`、`logs`。迁移必须指向容器数据库。
+- **不要**对这个项目执行 `down -v`：会连同 `db_data` / `uploads` / `exports` 一起删。
+- 变量、备份与回退步骤见 `docs/design/phase19-data-lifecycle.md` §9–§10。
+
 ## 0. 前置
 
 | 需要 | 说明 |
@@ -71,6 +87,7 @@ docker compose -f deploy/compose.yaml exec api python -c \
 | 代理日志 | `docker compose logs -f proxy`（JSON） |
 | Worker 最近执行 | `docker compose exec worker python -m wearmind_worker status --limit 10` |
 | Worker 是否健康 | `docker compose exec worker python -m wearmind_worker status --check`（`dead` 墓碑 > 0 或最近一次失败 → 退出码 **3**） |
+| 管理员运维（建号/重置口令） | `docker compose exec -it api python scripts/admin_cli.py --help`（`reset-password` 详见 `docs/ops/maintenance.md` §6） |
 
 - 日志轮转在 compose 里固定为 `json-file` + `max-size=10m` + `max-file=5`
   （每服务约 50 MiB 上限）。**不要**改成无上限：一个反复报错的接口能在几小时内写满磁盘。
@@ -82,7 +99,7 @@ docker compose -f deploy/compose.yaml exec api python -c \
 
 ## 3. 备份
 
-包含**两部分**：数据库 + 私有图片。缺一半等于没有备份。
+包含**三部分**：数据库 + 私有图片 + 个人数据导出文件。缺一部分都可能让"恢复"变成半份。
 
 ```bash
 mkdir -p backups
@@ -95,14 +112,22 @@ docker compose -f deploy/compose.yaml exec -T db \
 # 图片卷（保留 uploads/ 这一层目录名）
 docker run --rm -v wearmind_uploads:/data -v "$PWD/backups":/backup alpine \
   tar czf "/backup/uploads-$STAMP.tar.gz" -C /data uploads
+
+# 导出文件卷（Phase 19；卷不存在时这条会失败，说明还没有导出过）
+docker run --rm -v wearmind_exports:/data -v "$PWD/backups":/backup alpine \
+  tar czf "/backup/exports-$STAMP.tar.gz" -C /data exports
 ```
 
 非容器环境（或本机演练）用 `scripts/backup.sh`：
 
 ```bash
-DATABASE_URL=... UPLOAD_DIR=/path/to/uploads PG_DUMP=/path/to/pg_dump \
-  sh scripts/backup.sh backups
+DATABASE_URL=... UPLOAD_DIR=/path/to/uploads EXPORT_DIR=/path/to/exports \
+  PG_DUMP=/path/to/pg_dump sh scripts/backup.sh backups
 ```
+
+`EXPORT_DIR` 可省略：导出文件有 TTL（默认 24h）、内容可由用户重新导出，
+所以脚本把它当**可选**项；省略时 MANIFEST 会明确写 `exports_file=skipped`，
+不会让人误以为"备过了"。
 
 ### 一致性窗口
 
@@ -150,6 +175,12 @@ docker compose -f deploy/compose.yaml up -d              # 再切流量
   若新版本已经跑过不可逆迁移（例如删列），回退旧镜像会因列缺失而报错 —— 这类迁移必须
   先备份、并在维护窗口内执行。当前所有迁移都是**增量**（只加表 / 加约束），可 `downgrade`。
 - `down -v` 会删卷，等于删库与图片：**不要**在未经确认的情况下用。
+- **删号/导出（Phase 19）相关的回退**：默认先停受理与删除任务——
+  `ACCOUNT_DELETION_ENABLED=false docker compose -f deploy/compose.yaml up -d api worker`
+  （要长期保持就把它写进对应的变量源），确认已受理任务原样保留、
+  备份数据库与私有卷之后再决定修好向前走还是降级。
+  数据库降级**不会**恢复已经删除的账号、图片或导出文件。
+  完整步骤与降级前置条件见 `docs/design/phase19-data-lifecycle.md` §10。
 
 ## 6. 本地演练（无域名）
 

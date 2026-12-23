@@ -2,12 +2,12 @@
 
 AI 个人穿搭顾问。用照片或文字建立数字衣柜，结合天气、场景与个人偏好生成穿搭建议。
 
-> **当前状态：Phase 14（单机部署准备）**
-> 衣柜 / 登录 / 识别草稿 / 推荐 / 反馈 / 清理 Worker 已可用；部署材料在
-> [`deploy/`](deploy/README.md)（Docker Compose 单机）。
+> **当前状态：Phase 21（购物平台好物推荐，含和风天气实况接入）**
+> 衣柜 / 登录 / 识别草稿 / 推荐 / 反馈 / 清理 Worker / 管理后台 / BYOK / 数据生命周期 /
+> 购物好物与天气实况均已可用；部署材料在 [`deploy/`](deploy/README.md)（Docker Compose 单机）。
 >
-> **受控试用尚未可用**：部署材料齐全，但容器运行、代理链路与访问限制尚未验证；
-> 公开注册另需邮箱验证/找回、MFA、共享限流与告警，在线模型与多实例各有前置条件。
+> **上线前尚未闭环**：真实邮件通道（忘记密码需管理员用 `scripts/admin_cli.py reset-password`
+> 离线重置）、购物联盟真实凭据联调、CI 自动化与监控告警。
 > 分级门槛见 [`docs/design/phase14-deployment.md`](docs/design/phase14-deployment.md)
 > 与 [`docs/reports/2026-11-02-phase15-release-candidate.md`](docs/reports/2026-11-02-phase15-release-candidate.md)。
 
@@ -24,7 +24,7 @@ WearMind/
 │   │   ├── app/services/                 业务服务（身份解析等）
 │   │   ├── app/models/                   ORM 模型
 │   │   └── migrations/                   Alembic 迁移
-│   └── worker/       定时任务进程（占位，Phase 5 才实现）
+│   └── worker/       定时清理与维护任务进程（会话/令牌清理、删号、导出等）
 ├── packages/
 │   └── contracts/    OpenAPI → TS 类型契约（Phase 1 实现生成器）
 ├── docs/
@@ -222,11 +222,58 @@ cd apps/api && uv run pytest -q
 | POST | `/api/v1/items` | 201 | 归属由服务端身份决定 |
 | GET | `/api/v1/items` | 200 | 只返回自己的；`limit`(1–100) / `offset` |
 | GET | `/api/v1/items/{id}` | 200 | 他人或不存在均 **404** |
-| PATCH | `/api/v1/items/{id}` | 200 | 局部更新；`color`/`image_ref` 传 `null` 即清空 |
+| PATCH | `/api/v1/items/{id}` | 200 | 局部更新；`color`/`image_ref`/新属性传 `null` 即清空 |
 | DELETE | `/api/v1/items/{id}` | 204 | 无响应体；他人或不存在均 404 |
 
 响应不含 `user_id`；请求体出现 `user_id`、`id`、`created_at` 等未声明字段一律 422。
 **越权访问与他人资源不存在返回完全相同的 404**，不泄露资源存在性。
+
+Phase 23 起衣物支持 6 个**可选**属性（全部可空，`null` = 未填写）：`season`
+（`spring`/`summer`/`autumn`/`winter`）、`thickness`（`thin`/`medium`/`thick`）、
+`material`（≤32 字）、`occasion`（同穿搭场合枚举）、`brand`（≤40 字）、`size`（≤16 字）。
+创建/更新/读取与数据导出都包含这些字段；目前它们只用于展示与搜索，尚未改变推荐规则。
+
+## 购物平台好物推荐 API（/api/v1/shopping，Phase 21）
+
+在穿搭顾问里可以为候选搭配的每件衣物找同款，也可以在单独的"好物"页按条件浏览。
+内置目录是**离线示例数据**（响应里 `data_source=demo_catalog`，`disclaimer` 会随每次响应
+下发并在界面展示）；接入真实平台只需新增一个实现 `ShoppingProvider` 协议的适配器，
+详见 [`docs/design/phase21-shopping.md`](docs/design/phase21-shopping.md)。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/shopping/meta` | 风格/平台/价格预设/排序选项、数据来源与免责声明；总开关关闭时 `enabled=false` |
+| POST | `/api/v1/shopping/search` | 按关键词、类别、颜色、风格、平台、价格区间（整数分）筛选，支持排序与分页 |
+| POST | `/api/v1/shopping/outfit` | 为 1–10 件搭配单品找同款/同类商品；严格条件无结果时只放宽颜色/风格，不放宽价格与平台 |
+| GET | `/api/v1/shopping/preferences` | 读取我的默认价格区间/风格/平台 |
+| PUT | `/api/v1/shopping/preferences` | 整体替换默认购物偏好；`null` 表示不限 |
+| GET | `/api/v1/shopping/favorites` | 我的收藏（商品快照）+ 同类更低价提示 `price_alert` |
+| POST | `/api/v1/shopping/favorites` | 收藏/更新一件好物快照；`(user_id, offer_id)` 幂等，每人最多 100 件 |
+| DELETE | `/api/v1/shopping/favorites/{offer_id}` | 取消收藏，幂等 204 |
+
+`price_alert` 的口径是"相同类别 + 相同颜色（若收藏时有颜色）且严格更低价"，是**同类比价**
+而非同一商品的实时报价；金额仍为整数分。收藏会写入个人数据导出（`shopping_favorites`）。
+
+`SHOPPING_ENABLED=false` 时除 `/meta` 外返回 503 `shopping_disabled`；`SHOPPING_CATALOG_PATH`
+可指向自定义 JSON 商品目录（相对路径按仓库根解释）。
+
+## 天气接入
+
+天气由前端同源路由 `apps/web/app/weather-service/route.ts` 聚合，按顺序尝试三个数据源，
+前一个没配或失败时自动降级到下一个——**不填任何密钥也能用**：
+
+| 顺序 | 数据源 | 密钥 | 免费额度 | 说明 |
+|---|---|---|---|---|
+| 1 | 和风天气（实况） | `QWEATHER_API_HOST` + `QWEATHER_API_KEY`（可选） | 每月前 50,000 次请求免费，超出 0.0007 元/次 | 1 公里分辨率、分钟级更新；未配置则跳过 |
+| 2 | Open-Meteo | 不需要 | 非商业用途免费（<10,000 次/天） | 模式数据；默认免费通道 |
+| 3 | MET Norway | 不需要 | 免费 | 模式数据；Open-Meteo 不可达时的最终兜底 |
+
+- 想用实况数据：在和风天气控制台创建项目并添加 **API Key** 凭据，把 API Host 与 Key 填进
+  `apps/web/.env.local`（模板见 `apps/web/.env.example`）。密钥只在服务端使用，不会发到浏览器。
+- 不想注册任何账号：什么都不填，自动走 Open-Meteo / MET Norway；界面会标注"当前天气为模式估算"。
+- 城市检索优先查内置中国城市表（`apps/web/lib/cities-cn.json`，924 条，按需加载），
+  Open-Meteo 地名接口只作补充；定位失败的坐标不会被缓存。
+- 数据来源与许可标注在天气卡片底部（和风天气归因链接、Open-Meteo CC BY 4.0、GeoNames）。
 
 ## 关于 PostgreSQL（已安装）
 

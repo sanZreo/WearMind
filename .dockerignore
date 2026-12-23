@@ -51,6 +51,9 @@ apps/api/tests
 apps/web
 packages
 scripts
+# 唯一需要进运行镜像的脚本：管理员 CLI（离线重置口令/首位管理员等运维入口）。
+# 例外必须写在排除规则之后，Docker 才会重新包含这个文件。
+!scripts/admin_cli.py
 .workbuddy
 .dsh-acl-recovery
 deploy/.env

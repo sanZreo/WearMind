@@ -1,22 +1,23 @@
-# tests/（根级）
+# 测试入口索引
 
-跨应用的端到端测试，与 `apps/api/tests/` 的分工如下：
+这层目录**不再承载测试**（Phase 20 修正：此前的 README 还停在 Phase 0，
+把"以后在这里写 Playwright"说成现状，实际 E2E 早就落在 `var/e2e/`）。
 
 | 位置 | 内容 | 运行方式 |
 |---|---|---|
 | `apps/api/tests/` | 后端单元测试与接口契约测试 | `uv run pytest apps/api/tests` |
-| `tests/`（此处） | 跨应用 E2E：真实浏览器访问前端 + 真实 HTTP 调后端 | Phase 5 引入 Playwright 后启用 |
+| `scripts/check.sh` | 一条命令跑完 lint + 测试 + 前端检查 | `sh scripts/check.sh` |
+| `var/e2e/biz_drill/` | 隔离环境的浏览器演练脚本（Playwright，`*.mjs`） | 见各脚本头部注释 |
 
-## 为什么现在建目录但不写测试
+## 为什么 `var/e2e/` 不在版本库
 
-E2E 需要一个稳定的业务流程（登录 → 加衣 → 看推荐 → 反馈）作为断言对象。
-Phase 0 连登录都还没有，此时写"打开首页检查标题"之类的测试只是凑数，
-维护成本高于收益。等 Phase 3 有完整链路时再落地，测试才有意义。
+演练脚本会读取隔离 schema 的连接串、临时主密钥路径与本机浏览器可执行文件路径；
+把它们放进 `tests/` 等于把"本机路径"变成仓库内容。`var/` 已被 `.gitignore` 排除，
+脚本与产物一起留在本机，需要时按 `docs/ops/maintenance.md` 的方式重建。
 
-当前已覆盖的验证在 `apps/api/tests/`：
+## 跑测试前的两条硬约束
 
-- `/health` 返回结构化 JSON，且明确区分进程状态与数据库状态
-- 未配置数据库时 `/health/ready` 必须返回 503（而不是假装就绪）
-- `/health` 响应中不含密码、DSN、API Key
-- 404 使用统一错误信封，并带 `request_id`
-- 本阶段不得存在任何 agent / recommend 接口
+1. **不要在 `apps/api/.env` 指向的 schema 上跑**。测试会建表、插数据；用
+   `TEST_DATABASE_URL` 指向一次性 schema（`scripts/check.sh` 默认就是这么做的）。
+2. 需要 PostgreSQL 17；`pg_isready` 不通时先起库，不要期待测试自动跳过 ——
+   跳过会把"没跑"伪装成"通过"。
