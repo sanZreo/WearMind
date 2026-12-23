@@ -79,6 +79,9 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Generate route types (next typegen)
+        # LayoutProps / PageProps 由 Next 生成在 .next/types，干净检出后必须先 typegen 再 tsc。
+        run: npx next typegen
       - name: Type check (tsc)
         run: npx tsc --noEmit
       - name: Lint (eslint)

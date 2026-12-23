@@ -43,12 +43,15 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
-_DDL = (
-    # 不再手写列：`LIKE ... INCLUDING ALL` 把真实 sessions 的列、类型、NOT NULL、
-    # CHECK、唯一约束全部照抄过来，临时表因此不可能与真实 schema 脱节。
-    "CREATE TEMPORARY TABLE sessions (LIKE public.sessions INCLUDING ALL)",
-    "CREATE TEMPORARY TABLE probe_writes (note TEXT NOT NULL)",
-)
+
+def _ddl(schema: str) -> tuple[str, ...]:
+    """`schema` 是真实 sessions 表所在 schema（本地通常是 public，CI 是独立 schema）。"""
+    return (
+        # 不再手写列：`LIKE ... INCLUDING ALL` 把真实 sessions 的列、类型、NOT NULL、
+        # CHECK、唯一约束全部照抄过来，临时表因此不可能与真实 schema 脱节。
+        f"CREATE TEMPORARY TABLE sessions (LIKE {schema}.sessions INCLUDING ALL)",
+        "CREATE TEMPORARY TABLE probe_writes (note TEXT NOT NULL)",
+    )
 
 
 @dataclass
@@ -62,7 +65,8 @@ class _Harness:
 @pytest.fixture
 def harness(db_engine: Engine) -> _Harness:
     conn = db_engine.connect()
-    for ddl in _DDL:
+    schema = conn.execute(text("SELECT current_schema()")).scalar_one()
+    for ddl in _ddl(schema):
         conn.execute(text(ddl))
     conn.commit()
     # `join_transaction_mode="control_fully"` 不是随手写的：默认的

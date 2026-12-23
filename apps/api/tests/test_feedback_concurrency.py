@@ -45,12 +45,15 @@ RECEIPT_ID = "a" * 32
 def probe(db_engine: Engine) -> Iterator[str]:
     """建探测 schema → 跑用例 → 关连接 → 删 schema。"""
     with db_engine.connect() as conn:
+        # 真实表所在 schema 由连接的 search_path 决定：本地开发库通常是 public，
+        # CI 用独立 schema（wm_ci）。写死 public 在 CI 会找不到表。
+        schema = conn.execute(text("SELECT current_schema()")).scalar_one()
         conn.execute(text(f"DROP SCHEMA IF EXISTS {PROBE_SCHEMA} CASCADE"))
         conn.execute(text(f"CREATE SCHEMA {PROBE_SCHEMA}"))
         conn.execute(
             text(
                 f"CREATE TABLE {PROBE_SCHEMA}.recommendation_feedback"
-                " (LIKE public.recommendation_feedback INCLUDING ALL)"
+                f" (LIKE {schema}.recommendation_feedback INCLUDING ALL)"
             )
         )
         conn.commit()
